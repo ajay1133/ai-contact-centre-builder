@@ -1,6 +1,7 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import {
   AssociatePhoneNumberContactFlowCommand,
+  AssociateRoutingProfileQueuesCommand,
   ClaimPhoneNumberCommand,
   ConnectClient,
   CreateContactFlowCommand,
@@ -20,15 +21,26 @@ import {
   SearchAvailablePhoneNumbersCommand,
   UpdateContactFlowContentCommand,
 } from '@aws-sdk/client-connect';
-import { FlowBlueprintIRSchema, PROVISIONING_JOB_TYPES, type FlowBlueprintIR } from '@connect-ai/shared';
+import {
+  CompilableBlueprintSchema,
+  FlowBlueprintIRSchema,
+  PROVISIONING_JOB_TYPES,
+  type DiagnosticReport,
+  type FlowBlueprintIR,
+} from '@connect-ai/shared';
+import { Prisma } from '@prisma/client';
 import { z } from 'zod';
-import { supabase } from '../lib/supabase.js';
+import { archiveProvisioningMessage, readProvisioningMessage, type QueueMessageRow } from '../lib/queue.js';
+import { encryptSecret } from '../lib/secretBox.js';
+import { prisma } from '../lib/prisma.js';
 import { createCustomerCredentialProvider } from '../services/awsStsService.js';
-import { parseQueuePlaceholder, type ConnectFlowJson } from '../services/flowCompiler.js';
+import { compileBlueprintToConnectFlow, parseQueuePlaceholder, type ConnectFlowJson } from '../services/flowCompiler.js';
+import { decideFailureOutcome, diagnoseProvisioningFailure, type FailureOutcome } from '../services/awsDiagnosticsService.js';
 
 const POLL_IDLE_MS = 3000;
 const MESSAGE_VISIBILITY_SECONDS = 300;
-const MAX_ATTEMPTS = 3;
+/** Jobs that must not run again from the queue: finished, or waiting for the founder to resume them. */
+const TERMINAL_OR_WAITING_STATUSES = new Set(['COMPLETED', 'FAILED', 'NEEDS_USER_ACTION']);
 const SHUTDOWN_GRACE_MS = 30_000;
 
 const INSTANCE_DELETE_POLL_MS = 10_000;
@@ -77,7 +89,6 @@ export interface UserArtifact {
   username: string;
   roleName: string;
   userId: string;
-  tempPassword: string | null;
 }
 
 export interface ProvisioningArtifacts {
@@ -85,6 +96,8 @@ export interface ProvisioningArtifacts {
   instanceId?: string;
   instanceArn?: string;
   instanceAlias?: string;
+  /** Kept so an auto-fix that renames the alias can reuse the same suffix on the next attempt. */
+  aliasSuffix?: string;
   instanceActive?: boolean;
   serviceRole?: string;
   accessUrl?: string;
@@ -111,27 +124,31 @@ type PgmqMessage = z.infer<typeof pgmqMessageSchema>;
 
 interface ConnectionRow {
   id: string;
-  user_id: string;
-  external_id: string;
-  iam_role_arn: string | null;
-  aws_region: string;
+  userId: string;
+  externalId: string;
+  iamRoleArn: string | null;
+  awsRegion: string;
   status: string;
 }
 
 interface JobRow {
   id: string;
-  user_id: string;
-  aws_connection_id: string;
-  chat_session_id: string | null;
-  job_type: string;
+  userId: string;
+  awsConnectionId: string;
+  chatSessionId: string | null;
+  jobType: string;
   status: string;
-  provisioned_artifacts: ProvisioningArtifacts | null;
+  currentStep: string;
+  provisionedArtifacts: ProvisioningArtifacts | null;
+  retryCount: number;
+  diagnosticReport: DiagnosticReport | null;
+  createdAt: Date;
 }
 
 interface ChatSessionRow {
-  latest_ir: unknown;
-  compiled_flow_json: ConnectFlowJson | null;
-  is_approved: boolean;
+  latestIr: unknown;
+  compiledFlowJson: ConnectFlowJson | null;
+  isApproved: boolean;
 }
 
 interface JobContext {
@@ -146,11 +163,6 @@ interface JobContext {
 interface CreateContext extends JobContext {
   blueprint: FlowBlueprintIR;
   flow: ConnectFlowJson;
-}
-
-export function shouldRetryJob(error: unknown, readCount: number): boolean {
-  const retryable = error instanceof ProvisioningError ? error.retryable : true;
-  return retryable && readCount < MAX_ATTEMPTS;
 }
 
 export function buildUsername(roleName: string, index: number): string {
@@ -229,102 +241,163 @@ async function listAll<TPage extends { NextToken?: string }, TItem>(
   return items;
 }
 
-async function updateJob(jobId: string, patch: Record<string, unknown>): Promise<void> {
-  const { error } = await supabase
-    .from('provisioning_jobs')
-    .update({ ...patch, updated_at: new Date().toISOString() })
-    .eq('id', jobId);
-  if (error) {
-    throw new Error(`Failed to update provisioning job: ${error.message}`);
+async function updateJob(jobId: string, patch: Prisma.ProvisioningJobUncheckedUpdateInput): Promise<void> {
+  try {
+    await prisma.provisioningJob.updateMany({
+      where: { id: jobId },
+      data: { ...patch, updatedAt: new Date() },
+    });
+  } catch (error) {
+    throw new Error(`Failed to update provisioning job: ${errorMessage(error)}`);
   }
 }
 
 async function loadJob(jobId: string): Promise<JobRow | null> {
-  const { data, error } = await supabase
-    .from('provisioning_jobs')
-    .select('id, user_id, aws_connection_id, chat_session_id, job_type, status, provisioned_artifacts')
-    .eq('id', jobId)
-    .maybeSingle<JobRow>();
-  if (error) {
-    throw new Error(`Failed to load provisioning job: ${error.message}`);
+  const data = await prisma.provisioningJob
+    .findFirst({
+      where: { id: jobId },
+      select: {
+        id: true,
+        userId: true,
+        awsConnectionId: true,
+        chatSessionId: true,
+        jobType: true,
+        status: true,
+        currentStep: true,
+        provisionedArtifacts: true,
+        retryCount: true,
+        diagnosticReport: true,
+        createdAt: true,
+      },
+    })
+    .catch((error: unknown) => {
+      throw new Error(`Failed to load provisioning job: ${errorMessage(error)}`);
+    });
+  if (!data) {
+    return null;
   }
-  return data;
+  return {
+    ...data,
+    provisionedArtifacts: data.provisionedArtifacts as ProvisioningArtifacts | null,
+    diagnosticReport: data.diagnosticReport as DiagnosticReport | null,
+  };
 }
 
+
+
 async function archiveMessage(msgId: number): Promise<void> {
-  const { error } = await supabase.rpc('archive_provisioning_job', { p_msg_id: msgId });
-  if (error) {
-    throw new Error(`Failed to archive provisioning message: ${error.message}`);
+  try {
+    await archiveProvisioningMessage(msgId);
+  } catch (error) {
+    throw new Error(`Failed to archive provisioning message: ${errorMessage(error)}`);
   }
 }
 
 async function readNextMessage(): Promise<PgmqMessage | undefined> {
-  const { data, error } = await supabase.rpc('read_provisioning_job', {
-    p_vt: MESSAGE_VISIBILITY_SECONDS,
-  });
-  if (error) {
-    throw new Error(`Failed to read provisioning queue: ${error.message}`);
+  let row: QueueMessageRow | undefined;
+  try {
+    row = await readProvisioningMessage(MESSAGE_VISIBILITY_SECONDS);
+  } catch (error) {
+    throw new Error(`Failed to read provisioning queue: ${errorMessage(error)}`);
   }
-  const row = (data as unknown[] | null)?.[0];
   return row === undefined ? undefined : pgmqMessageSchema.parse(row);
 }
 
-async function loadVerifiedConnection(payload: ProvisioningPayload) {
-  const { data, error } = await supabase
-    .from('aws_connections')
-    .select('id, user_id, external_id, iam_role_arn, aws_region, status')
-    .eq('id', payload.awsConnectionId)
-    .eq('user_id', payload.userId)
-    .maybeSingle<ConnectionRow>();
-  if (error) {
-    throw new Error(`Failed to load aws_connections: ${error.message}`);
+async function loadConnectionForDiagnosis(
+  payload: ProvisioningPayload,
+): Promise<{ roleArn: string | null; externalId: string; region: string } | null> {
+  let data: ConnectionRow | null;
+  try {
+    data = await prisma.awsConnection.findFirst({
+      where: { id: payload.awsConnectionId, userId: payload.userId },
+      select: { id: true, userId: true, externalId: true, iamRoleArn: true, awsRegion: true, status: true },
+    });
+  } catch {
+    return null;
   }
-  if (!data || data.status !== 'VERIFIED' || !data.iam_role_arn) {
+  if (!data) {
+    return null;
+  }
+  return { roleArn: data.iamRoleArn, externalId: data.externalId, region: data.awsRegion };
+}
+
+async function loadVerifiedConnection(payload: ProvisioningPayload) {
+  let data: ConnectionRow | null;
+  try {
+    data = await prisma.awsConnection.findFirst({
+      where: { id: payload.awsConnectionId, userId: payload.userId },
+      select: { id: true, userId: true, externalId: true, iamRoleArn: true, awsRegion: true, status: true },
+    });
+  } catch (error) {
+    throw new Error(`Failed to load aws_connections: ${errorMessage(error)}`);
+  }
+  if (!data || data.status !== 'VERIFIED' || !data.iamRoleArn) {
     throw new ProvisioningError('AWS connection is not verified', false);
   }
   return {
-    roleArn: data.iam_role_arn,
-    externalId: data.external_id,
-    region: data.aws_region,
+    roleArn: data.iamRoleArn,
+    externalId: data.externalId,
+    region: data.awsRegion,
   };
 }
 
 async function loadApprovedSession(userId: string, chatSessionId: string) {
-  const { data, error } = await supabase
-    .from('chat_sessions')
-    .select('latest_ir, compiled_flow_json, is_approved')
-    .eq('id', chatSessionId)
-    .eq('user_id', userId)
-    .maybeSingle<ChatSessionRow>();
-  if (error) {
-    throw new Error(`Failed to load chat session: ${error.message}`);
+  let data: ChatSessionRow | null;
+  try {
+    const row = await prisma.chatSession.findFirst({
+      where: { id: chatSessionId, userId },
+      select: { latestIr: true, compiledFlowJson: true, isApproved: true },
+    });
+    data = row && {
+      ...row,
+      compiledFlowJson: row.compiledFlowJson as ConnectFlowJson | null,
+    };
+  } catch (error) {
+    throw new Error(`Failed to load chat session: ${errorMessage(error)}`);
   }
-  if (!data || !data.is_approved || !data.compiled_flow_json) {
+  if (!data || !data.isApproved || !data.compiledFlowJson) {
     throw new ProvisioningError('Approved chat session with a compiled flow was not found', false);
   }
-  const blueprint = FlowBlueprintIRSchema.safeParse(data.latest_ir);
+  const blueprint = CompilableBlueprintSchema.safeParse(data.latestIr);
   if (!blueprint.success) {
     throw new ProvisioningError('Stored blueprint is invalid', false);
   }
-  return { blueprint: blueprint.data, flow: data.compiled_flow_json };
+  return { blueprint: blueprint.data, flow: data.compiledFlowJson };
+}
+
+
+async function storeTempPassword(jobId: string, username: string, password: string): Promise<void> {
+  // Written immediately after CreateUser so the password survives retries and later failures.
+  try {
+    await prisma.provisioningSecret.create({
+      data: {
+        jobId,
+        username,
+        encryptedPassword: encryptSecret(password),
+      },
+    });
+  } catch (error) {
+    throw new Error(`Failed to store temporary password for "${username}": ${errorMessage(error)}`);
+  }
 }
 
 async function saveProgress(ctx: JobContext, step: string, percent: number): Promise<void> {
   await updateJob(ctx.jobId, {
-    current_step: step,
-    progress_percent: percent,
-    provisioned_artifacts: ctx.artifacts,
+    currentStep: step,
+    progressPercent: percent,
+    provisionedArtifacts: ctx.artifacts as Prisma.InputJsonValue,
   });
 }
 
 async function completeJob(ctx: JobContext): Promise<void> {
   await updateJob(ctx.jobId, {
     status: 'COMPLETED',
-    current_step: 'FINALIZE',
-    progress_percent: 100,
-    provisioned_artifacts: ctx.artifacts,
+    currentStep: 'FINALIZE',
+    progressPercent: 100,
+    provisionedArtifacts: ctx.artifacts as Prisma.InputJsonValue,
   });
 }
+
 
 async function waitForInstanceRemoval(connect: ConnectClient, instanceId: string): Promise<void> {
   const deadline = Date.now() + INSTANCE_DELETE_TIMEOUT_MS;
@@ -344,16 +417,17 @@ async function waitForInstanceRemoval(connect: ConnectClient, instanceId: string
 
 async function deleteExistingInstance(ctx: JobContext): Promise<void> {
   if (!ctx.artifacts.oldInstanceDeleted) {
-    const { data, error } = await supabase
-      .from('contact_centers')
-      .select('connect_instance_id')
-      .eq('aws_connection_id', ctx.awsConnectionId)
-      .maybeSingle<{ connect_instance_id: string | null }>();
-    if (error) {
-      throw new Error(`Failed to load contact_centers: ${error.message}`);
+    let existing: { connectInstanceId: string | null } | null;
+    try {
+      existing = await prisma.contactCenter.findUnique({
+        where: { awsConnectionId: ctx.awsConnectionId },
+        select: { connectInstanceId: true },
+      });
+    } catch (error) {
+      throw new Error(`Failed to load contact_centers: ${errorMessage(error)}`);
     }
 
-    const instanceId = data?.connect_instance_id;
+    const instanceId = existing?.connectInstanceId;
     if (instanceId) {
       try {
         await ctx.connect.send(new DeleteInstanceCommand({ InstanceId: instanceId }));
@@ -366,12 +440,10 @@ async function deleteExistingInstance(ctx: JobContext): Promise<void> {
       await sleep(DELETE_COOLDOWN_MS);
     }
 
-    const { error: deleteError } = await supabase
-      .from('contact_centers')
-      .delete()
-      .eq('aws_connection_id', ctx.awsConnectionId);
-    if (deleteError) {
-      throw new Error(`Failed to delete contact_centers row: ${deleteError.message}`);
+    try {
+      await prisma.contactCenter.deleteMany({ where: { awsConnectionId: ctx.awsConnectionId } });
+    } catch (error) {
+      throw new Error(`Failed to delete contact_centers row: ${errorMessage(error)}`);
     }
     ctx.artifacts.oldInstanceDeleted = true;
   }
@@ -380,15 +452,17 @@ async function deleteExistingInstance(ctx: JobContext): Promise<void> {
 
 async function createInstance(ctx: CreateContext): Promise<void> {
   if (!ctx.artifacts.instanceId) {
-    const alias = `${ctx.instanceAliasPrefix}-${randomBytes(2).toString('hex')}`;
-    // Using the job id as ClientToken makes a retried call return the same instance.
+    const suffix = ctx.artifacts.aliasSuffix ?? randomBytes(2).toString('hex');
+    const alias = `${ctx.instanceAliasPrefix}-${suffix}`;
+    // The token combines job id and suffix: a retried call with the same alias returns the same instance,
+    // while an alias-conflict fix with a new suffix is a distinct request.
     const response = await ctx.connect.send(
       new CreateInstanceCommand({
         IdentityManagementType: 'CONNECT_MANAGED',
         InstanceAlias: alias,
         InboundCallsEnabled: true,
         OutboundCallsEnabled: true,
-        ClientToken: ctx.jobId,
+        ClientToken: `${ctx.jobId}-${suffix}`,
       }),
     );
     if (!response.Id) {
@@ -397,6 +471,7 @@ async function createInstance(ctx: CreateContext): Promise<void> {
     ctx.artifacts.instanceId = response.Id;
     ctx.artifacts.instanceArn = response.Arn;
     ctx.artifacts.instanceAlias = alias;
+    ctx.artifacts.aliasSuffix = suffix;
   }
   await saveProgress(ctx, 'CREATE_INSTANCE', 20);
 }
@@ -472,11 +547,25 @@ async function configureHoursAndQueues(ctx: CreateContext): Promise<void> {
           throw new ProvisioningError(`CreateQueue returned no id for "${spec.name}"`, true);
         }
         queues[spec.name] = { queueId: created.QueueId, queueArn: created.QueueArn };
+        if (ctx.artifacts.routingProfileId) {
+          await associateQueueWithProfile(ctx, ctx.artifacts.routingProfileId, created.QueueId);
+        }
       }
       await saveProgress(ctx, 'CONFIGURE_HOURS_AND_QUEUES', 55);
     }
   }
   await saveProgress(ctx, 'CONFIGURE_HOURS_AND_QUEUES', 65);
+}
+
+async function associateQueueWithProfile(ctx: CreateContext, routingProfileId: string, queueId: string): Promise<void> {
+  const instanceId = requireArtifact(ctx.artifacts.instanceId, 'instanceId');
+  await ctx.connect.send(
+    new AssociateRoutingProfileQueuesCommand({
+      InstanceId: instanceId,
+      RoutingProfileId: routingProfileId,
+      QueueConfigs: [{ QueueReference: { QueueId: queueId, Channel: 'VOICE' }, Priority: 1, Delay: 0 }],
+    }),
+  );
 }
 
 async function createRoutingAndUsers(ctx: CreateContext): Promise<void> {
@@ -497,6 +586,9 @@ async function createRoutingAndUsers(ctx: CreateContext): Promise<void> {
     const match = existing.find((profile) => profile.Name === name);
     if (match?.Id) {
       ctx.artifacts.routingProfileId = match.Id;
+      for (const queue of queueArtifacts) {
+        await associateQueueWithProfile(ctx, match.Id, queue.queueId);
+      }
     } else {
       const created = await ctx.connect.send(
         new CreateRoutingProfileCommand({
@@ -568,7 +660,7 @@ async function createRoutingAndUsers(ctx: CreateContext): Promise<void> {
       const existingId = remoteIds.get(user.username);
       if (existingId) {
         // The account exists from an earlier attempt, so its password is unknown.
-        users.push({ username: user.username, roleName: user.roleName, userId: existingId, tempPassword: null });
+        users.push({ username: user.username, roleName: user.roleName, userId: existingId });
       } else {
         const tempPassword = generateTempPassword();
         const created = await ctx.connect.send(
@@ -577,7 +669,7 @@ async function createRoutingAndUsers(ctx: CreateContext): Promise<void> {
             Username: user.username,
             Password: tempPassword,
             IdentityInfo: { FirstName: user.roleName, LastName: user.username.slice(-2) },
-            PhoneConfig: { PhoneType: 'SOFT_PHONE' },
+            PhoneConfig: { PhoneType: 'SOFT_PHONE', AutoAccept: false, AfterContactWorkTimeLimit: 0 },
             SecurityProfileIds: [user.securityProfileId],
             RoutingProfileId: routingProfileId,
           }),
@@ -585,7 +677,8 @@ async function createRoutingAndUsers(ctx: CreateContext): Promise<void> {
         if (!created.UserId) {
           throw new ProvisioningError(`CreateUser returned no id for "${user.username}"`, true);
         }
-        users.push({ username: user.username, roleName: user.roleName, userId: created.UserId, tempPassword });
+        await storeTempPassword(ctx.jobId, user.username, tempPassword);
+        users.push({ username: user.username, roleName: user.roleName, userId: created.UserId });
       }
       await saveProgress(ctx, 'CREATE_ROUTING_AND_USERS', 75);
     }
@@ -666,6 +759,10 @@ async function claimPhoneNumber(ctx: CreateContext): Promise<void> {
       artifacts.phoneNumber = candidate;
       artifacts.phoneNumberId = claimed.PhoneNumberId;
     } catch (error) {
+      // Compliance and verification holds are surfaced to diagnosis so the founder or an auto-fix can act on them.
+      if (/compliance|regulat|verification|on hold/i.test(errorMessage(error))) {
+        throw error;
+      }
       artifacts.phoneWarning = `Phone number could not be claimed: ${errorMessage(error)}`;
     }
   }
@@ -689,27 +786,31 @@ async function claimPhoneNumber(ctx: CreateContext): Promise<void> {
 
 async function finalizeContactCenter(ctx: CreateContext): Promise<void> {
   const artifacts = ctx.artifacts;
-  const { error } = await supabase.from('contact_centers').upsert(
-    {
-      user_id: ctx.userId,
-      aws_connection_id: ctx.awsConnectionId,
-      connect_instance_id: requireArtifact(artifacts.instanceId, 'instanceId'),
-      connect_instance_arn: artifacts.instanceArn ?? null,
-      instance_alias: requireArtifact(artifacts.instanceAlias, 'instanceAlias'),
-      access_url: artifacts.accessUrl ?? null,
-      claimed_phone_number: artifacts.phoneNumber ?? null,
-      status: 'ACTIVE',
-      blueprint_ir: ctx.blueprint,
-      compiled_connect_flow: resolvedFlow(ctx),
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'aws_connection_id' },
-  );
-  if (error) {
-    throw new Error(`Failed to save contact_centers: ${error.message}`);
+  const values = {
+    userId: ctx.userId,
+    awsConnectionId: ctx.awsConnectionId,
+    connectInstanceId: requireArtifact(artifacts.instanceId, 'instanceId'),
+    connectInstanceArn: artifacts.instanceArn ?? null,
+    instanceAlias: requireArtifact(artifacts.instanceAlias, 'instanceAlias'),
+    accessUrl: artifacts.accessUrl ?? null,
+    claimedPhoneNumber: artifacts.phoneNumber ?? null,
+    status: 'ACTIVE',
+    blueprintIr: ctx.blueprint as unknown as Prisma.InputJsonValue,
+    compiledConnectFlow: resolvedFlow(ctx) as unknown as Prisma.InputJsonValue,
+    updatedAt: new Date(),
+  };
+  try {
+    await prisma.contactCenter.upsert({
+      where: { awsConnectionId: ctx.awsConnectionId },
+      create: values,
+      update: values,
+    });
+  } catch (error) {
+    throw new Error(`Failed to save contact_centers: ${errorMessage(error)}`);
   }
   await completeJob(ctx);
 }
+
 
 async function runProvisioningJob(payload: ProvisioningPayload, job: JobRow): Promise<void> {
   const connection = await loadVerifiedConnection(payload);
@@ -718,7 +819,7 @@ async function runProvisioningJob(payload: ProvisioningPayload, job: JobRow): Pr
       ? undefined
       : await loadApprovedSession(payload.userId, payload.chatSessionId);
 
-  await updateJob(job.id, { status: 'RUNNING', error_message: null });
+  await updateJob(job.id, { status: 'RUNNING', errorMessage: null });
 
   const connect = new ConnectClient({
     region: connection.region,
@@ -730,7 +831,7 @@ async function runProvisioningJob(payload: ProvisioningPayload, job: JobRow): Pr
     awsConnectionId: payload.awsConnectionId,
     instanceAliasPrefix: session?.blueprint.instanceAliasPrefix ?? 'connect',
     connect,
-    artifacts: { ...(job.provisioned_artifacts ?? {}) },
+    artifacts: { ...((job.provisionedArtifacts ?? {}) as ProvisioningArtifacts) },
   };
 
   if (payload.action === 'DELETE') {
@@ -761,34 +862,136 @@ async function handleMessage(message: PgmqMessage): Promise<void> {
     console.error(`Discarding invalid provisioning message ${message.msg_id}`, parsed.error.issues);
     const jobId = z.object({ jobId: z.uuid() }).safeParse(message.message).data?.jobId;
     if (jobId) {
-      await updateJob(jobId, { status: 'FAILED', error_message: 'Invalid provisioning message' });
+      await updateJob(jobId, { status: 'FAILED', errorMessage: 'Invalid provisioning message' });
     }
     await archiveMessage(message.msg_id);
     return;
   }
 
   const payload = parsed.data;
-  const job = await loadJob(payload.jobId);
-  if (!job || job.status === 'COMPLETED' || job.status === 'FAILED') {
-    await archiveMessage(message.msg_id);
-    return;
-  }
 
-  try {
-    await runProvisioningJob(payload, job);
-    await archiveMessage(message.msg_id);
-  } catch (error) {
-    const retry = shouldRetryJob(error, message.read_ct);
-    console.error(`Provisioning job ${payload.jobId} failed on attempt ${message.read_ct} (retry: ${retry})`, error);
-    await updateJob(payload.jobId, {
-      status: retry ? 'QUEUED' : 'FAILED',
-      error_message: errorMessage(error),
-    });
-    if (!retry) {
+  // An automatic fix re-runs the job in this loop. The message stays unarchived until the job finishes or waits for the founder.
+  for (;;) {
+    const job = await loadJob(payload.jobId);
+    if (!job || TERMINAL_OR_WAITING_STATUSES.has(job.status)) {
       await archiveMessage(message.msg_id);
+      return;
+    }
+
+    try {
+      await runProvisioningJob(payload, job);
+      await archiveMessage(message.msg_id);
+      return;
+    } catch (error) {
+      const outcome = await handleProvisioningFailure(payload, error);
+      if (outcome !== 'AUTO_FIXING') {
+        await archiveMessage(message.msg_id);
+        return;
+      }
     }
   }
 }
+
+/** Loads the stored design so diagnosis can propose a corrected one. Returns undefined if it is not valid. */
+async function loadDiagnosisBlueprint(payload: ProvisioningPayload): Promise<FlowBlueprintIR | undefined> {
+  if (!payload.chatSessionId) return undefined;
+  const row = await prisma.chatSession
+    .findFirst({
+      where: { id: payload.chatSessionId, userId: payload.userId },
+      select: { latestIr: true },
+    })
+    .catch((error: unknown) => {
+      throw new Error(`Failed to load chat session: ${errorMessage(error)}`);
+    });
+  const parsed = FlowBlueprintIRSchema.safeParse(row?.latestIr);
+  return parsed.success ? parsed.data : undefined;
+}
+
+/**
+ * Applies the fix the diagnosis chose and marks the job AUTO_FIXING with one more retry counted.
+ * A patched design is written to chat_sessions first, so the re-run compiles and deploys the corrected flow.
+ */
+async function applyDiagnosticFix(
+  payload: ProvisioningPayload,
+  report: DiagnosticReport,
+  latest: JobRow | null,
+  error: unknown,
+): Promise<void> {
+  const artifacts: ProvisioningArtifacts = { ...(latest?.provisionedArtifacts ?? {}) };
+
+  switch (report.suggestedFixAction) {
+    case 'APPEND_ALIAS_SUFFIX':
+      artifacts.aliasSuffix = randomBytes(2).toString('hex');
+      break;
+    case 'SKIP_PHONE_NUMBER':
+      artifacts.phoneWarning = `Phone number skipped automatically: ${report.rootCauseSummary}`;
+      break;
+    case 'PATCH_FLOW_BLUEPRINT': {
+      const patched = report.patchedBlueprint;
+      if (!patched || !payload.chatSessionId) {
+        throw new ProvisioningError('Diagnosis proposed a flow patch without a design to apply it to', false);
+      }
+      const { connectFlowJson } = compileBlueprintToConnectFlow(patched);
+      try {
+        await prisma.chatSession.updateMany({
+          where: { id: payload.chatSessionId, userId: payload.userId },
+          data: {
+            latestIr: patched as unknown as Prisma.InputJsonValue,
+            compiledFlowJson: connectFlowJson as unknown as Prisma.InputJsonValue,
+            updatedAt: new Date(),
+          },
+        });
+      } catch (patchError) {
+        throw new Error(`Failed to store patched blueprint: ${errorMessage(patchError)}`);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  await updateJob(payload.jobId, {
+    status: 'AUTO_FIXING',
+    errorMessage: errorMessage(error),
+    diagnosticReport: report as unknown as Prisma.InputJsonValue,
+    retryCount: (latest?.retryCount ?? 0) + 1,
+    provisionedArtifacts: artifacts as Prisma.InputJsonValue,
+  });
+}
+
+/** Diagnoses a failed run and records the outcome. AUTO_FIXING means a fix was applied and the job should run again. */
+async function handleProvisioningFailure(payload: ProvisioningPayload, error: unknown): Promise<FailureOutcome> {
+  console.error(`Provisioning job ${payload.jobId} failed`, error);
+
+  const latest = await loadJob(payload.jobId);
+  await updateJob(payload.jobId, { status: 'DIAGNOSING', errorMessage: errorMessage(error) });
+
+  const connection = await loadConnectionForDiagnosis(payload);
+  const report = await diagnoseProvisioningFailure({
+    region: connection?.region ?? 'us-east-1',
+    roleArn: connection?.roleArn ?? null,
+    externalId: connection?.externalId ?? null,
+    failedStep: latest?.currentStep ?? 'UNKNOWN',
+    instanceAlias: latest?.provisionedArtifacts?.instanceAlias,
+    blueprint: await loadDiagnosisBlueprint(payload),
+    error,
+  });
+
+  const outcome = decideFailureOutcome(report, latest?.retryCount ?? 0);
+  console.warn(`Provisioning job ${payload.jobId} diagnosed as ${report.category}; outcome ${outcome}`);
+
+  if (outcome === 'AUTO_FIXING') {
+    await applyDiagnosticFix(payload, report, latest, error);
+  } else {
+    await updateJob(payload.jobId, {
+      status: outcome,
+      errorMessage: errorMessage(error),
+      diagnosticReport: report as unknown as Prisma.InputJsonValue,
+    });
+  }
+  return outcome;
+}
+
 
 let running = false;
 let loop: Promise<void> | undefined;

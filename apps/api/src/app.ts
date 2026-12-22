@@ -3,6 +3,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { env } from './config/env.js';
 import { awsRouter } from './routes/awsRoutes.js';
 import { chatRouter } from './routes/chatRoutes.js';
+import { manageRouter } from './routes/manage.js';
 import { provisionRouter } from './routes/provisionRoutes.js';
 
 export function createApp() {
@@ -19,6 +20,7 @@ export function createApp() {
   app.use('/api/aws', awsRouter);
   app.use('/api/chat', chatRouter);
   app.use('/api/provision', provisionRouter);
+  app.use('/api/manage', manageRouter);
 
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ code: 'NOT_FOUND' });

@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { AwsConnection } from '@connect-ai/shared';
+import type { AwsConnection as AwsConnectionRow } from '@prisma/client';
 import { env } from '../config/env.js';
 import { requireVerifiedUser } from '../middleware/requireVerifiedUser.js';
-import { supabase } from '../lib/supabase.js';
+import { prisma } from '../lib/prisma.js';
 import { validateCustomerAwsAccess } from '../services/awsStsService.js';
 
 const ROLE_ARN_PATTERN = /^arn:aws[a-zA-Z-]*:iam::(\d{12}):role\/.+$/;
@@ -32,44 +33,36 @@ const manualSyncSchema = z.object({
   region: regionSchema.optional(),
 });
 
-interface AwsConnectionRow {
-  id: string;
-  user_id: string;
-  external_id: string;
-  aws_account_id: string | null;
-  iam_role_arn: string | null;
-  aws_region: string;
-  status: AwsConnection['status'];
-}
-
 interface ContactCenterRow {
   id: string;
   status: string;
-  instance_alias: string;
-  connect_instance_id: string | null;
-  access_url: string | null;
-  claimed_phone_number: string | null;
-  updated_at: string;
+  instanceAlias: string;
+  connectInstanceId: string | null;
+  accessUrl: string | null;
+  claimedPhoneNumber: string | null;
+  updatedAt: Date;
 }
+
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 const toAwsConnection = (row: AwsConnectionRow): AwsConnection => ({
   id: row.id,
-  userId: row.user_id,
-  externalId: row.external_id,
-  awsAccountId: row.aws_account_id ?? undefined,
-  iamRoleArn: row.iam_role_arn ?? undefined,
-  awsRegion: row.aws_region,
-  status: row.status,
+  userId: row.userId,
+  externalId: row.externalId,
+  awsAccountId: row.awsAccountId ?? undefined,
+  iamRoleArn: row.iamRoleArn ?? undefined,
+  awsRegion: row.awsRegion,
+  status: row.status as AwsConnection['status'],
 });
 
 const toContactCenterSummary = (row: ContactCenterRow) => ({
   id: row.id,
   status: row.status,
-  instanceAlias: row.instance_alias,
-  connectInstanceId: row.connect_instance_id,
-  accessUrl: row.access_url,
-  claimedPhoneNumber: row.claimed_phone_number,
-  updatedAt: row.updated_at,
+  instanceAlias: row.instanceAlias,
+  connectInstanceId: row.connectInstanceId,
+  accessUrl: row.accessUrl,
+  claimedPhoneNumber: row.claimedPhoneNumber,
+  updatedAt: row.updatedAt,
 });
 
 function buildQuickCreateUrl(externalId: string, region: string): string {
@@ -99,25 +92,26 @@ async function verifyAndPersist(
 ) {
   const validation = await validateCustomerAwsAccess(
     roleArn,
-    connection.external_id,
+    connection.externalId,
     region,
   );
 
-  const { data, error } = await supabase
-    .from('aws_connections')
-    .update({
-      iam_role_arn: roleArn,
-      aws_account_id: accountIdFromRoleArn(roleArn),
-      aws_region: region,
-      status: validation.hasPermissions ? 'VERIFIED' : 'INVALID_PERMISSIONS',
-      last_checked_at: new Date().toISOString(),
-    })
-    .eq('id', connection.id)
-    .select('*')
-    .single<AwsConnectionRow>();
-
-  if (error) {
-    throw new Error(`Failed to update aws_connections: ${error.message}`);
+  const awsAccountId = accountIdFromRoleArn(roleArn);
+  let data: AwsConnectionRow;
+  try {
+    // Throws if the row is missing, matching the previous single() error behaviour.
+    data = await prisma.awsConnection.update({
+      where: { id: connection.id },
+      data: {
+        iamRoleArn: roleArn,
+        awsAccountId,
+        awsRegion: region,
+        status: validation.hasPermissions ? 'VERIFIED' : 'INVALID_PERMISSIONS',
+        lastCheckedAt: new Date(),
+      },
+    });
+  } catch (err) {
+    throw new Error(`Failed to update aws_connections: ${messageOf(err)}`);
   }
 
   return {
@@ -158,33 +152,53 @@ awsRouter.post(
     const region = body.region ?? 'us-east-1';
     const externalId = randomUUID();
 
-    const { data, error } = await supabase
-      .from('aws_connections')
-      .upsert(
-        {
-          user_id: req.user!.id,
-          external_id: externalId,
-          aws_region: region,
-          aws_account_id: null,
-          iam_role_arn: null,
-          last_checked_at: null,
-          status: 'PENDING_SYNC',
-        },
-        { onConflict: 'user_id' },
-      )
-      .select('*')
-      .single<AwsConnectionRow>();
+    const values = {
+      userId: req.user!.id,
+      externalId,
+      awsRegion: region,
+      awsAccountId: null,
+      iamRoleArn: null,
+      lastCheckedAt: null,
+      status: 'PENDING_SYNC',
+    };
 
-    if (error) {
-      throw new Error(`Failed to initialise onboarding: ${error.message}`);
+    let connection: AwsConnectionRow;
+    try {
+      connection = await prisma.awsConnection.upsert({
+        where: { userId: req.user!.id },
+        create: values,
+        update: values,
+      });
+    } catch (err) {
+      throw new Error(`Failed to initialise onboarding: ${messageOf(err)}`);
     }
 
     res.status(200).json({
-      connection: toAwsConnection(data),
+      connection: toAwsConnection(connection),
       quickCreateUrl: buildQuickCreateUrl(externalId, region),
     });
   },
 );
+
+// Returns the Quick-Create link for the existing stack without rotating the ExternalId,
+// so the customer can update the IAM stack after a MISSING_IAM_PERMISSION failure.
+awsRouter.get('/update-stack-url', requireVerifiedUser, async (req: Request, res: Response) => {
+  let data: { externalId: string; awsRegion: string } | null;
+  try {
+    data = await prisma.awsConnection.findUnique({
+      where: { userId: req.user!.id },
+      select: { externalId: true, awsRegion: true },
+    });
+  } catch (err) {
+    throw new Error(`Failed to load AWS connection: ${messageOf(err)}`);
+  }
+  if (!data) {
+    res.status(404).json({ code: 'ONBOARDING_NOT_STARTED' });
+    return;
+  }
+
+  res.status(200).json({ quickCreateUrl: buildQuickCreateUrl(data.externalId, data.awsRegion) });
+});
 
 // Called by the customer's CloudFormation custom resource, so it is not behind user auth.
 // The unguessable ExternalId is the shared secret that authorises the request.
@@ -192,14 +206,13 @@ awsRouter.post('/webhook', async (req: Request, res: Response) => {
   const body = parseBody(webhookSchema, req, res);
   if (!body) return;
 
-  const { data: connection, error } = await supabase
-    .from('aws_connections')
-    .select('*')
-    .eq('external_id', body.externalId)
-    .maybeSingle<AwsConnectionRow>();
-
-  if (error) {
-    throw new Error(`Failed to look up aws_connections: ${error.message}`);
+  let connection: AwsConnectionRow | null;
+  try {
+    connection = await prisma.awsConnection.findUnique({
+      where: { externalId: body.externalId },
+    });
+  } catch (err) {
+    throw new Error(`Failed to look up aws_connections: ${messageOf(err)}`);
   }
   if (!connection) {
     res.status(404).json({ code: 'UNKNOWN_EXTERNAL_ID' });
@@ -215,7 +228,7 @@ awsRouter.post('/webhook', async (req: Request, res: Response) => {
   const result = await verifyAndPersist(
     connection,
     body.roleArn,
-    body.region ?? connection.aws_region,
+    body.region ?? connection.awsRegion,
   );
   res.status(200).json(result);
 });
@@ -227,14 +240,13 @@ awsRouter.post(
     const body = parseBody(manualSyncSchema, req, res);
     if (!body) return;
 
-    const { data: connection, error } = await supabase
-      .from('aws_connections')
-      .select('*')
-      .eq('user_id', req.user!.id)
-      .maybeSingle<AwsConnectionRow>();
-
-    if (error) {
-      throw new Error(`Failed to load aws_connections: ${error.message}`);
+    let connection: AwsConnectionRow | null;
+    try {
+      connection = await prisma.awsConnection.findUnique({
+        where: { userId: req.user!.id },
+      });
+    } catch (err) {
+      throw new Error(`Failed to load aws_connections: ${messageOf(err)}`);
     }
     if (!connection) {
       res.status(409).json({ code: 'ONBOARDING_NOT_STARTED' });
@@ -244,7 +256,7 @@ awsRouter.post(
     const result = await verifyAndPersist(
       connection,
       body.roleArn,
-      body.region ?? connection.aws_region,
+      body.region ?? connection.awsRegion,
     );
     res.status(200).json(result);
   },
@@ -256,26 +268,31 @@ awsRouter.get(
   async (req: Request, res: Response) => {
     const userId = req.user!.id;
 
-    const { data: connection, error: connectionError } = await supabase
-      .from('aws_connections')
-      .select('*')
-      .eq('user_id', userId)
-      .maybeSingle<AwsConnectionRow>();
-
-    if (connectionError) {
-      throw new Error(`Failed to load aws_connections: ${connectionError.message}`);
+    let connection: AwsConnectionRow | null;
+    try {
+      connection = await prisma.awsConnection.findUnique({
+        where: { userId },
+      });
+    } catch (err) {
+      throw new Error(`Failed to load aws_connections: ${messageOf(err)}`);
     }
 
-    const { data: contactCenter, error: contactCenterError } = await supabase
-      .from('contact_centers')
-      .select(
-        'id, status, instance_alias, connect_instance_id, access_url, claimed_phone_number, updated_at',
-      )
-      .eq('user_id', userId)
-      .maybeSingle<ContactCenterRow>();
-
-    if (contactCenterError) {
-      throw new Error(`Failed to load contact_centers: ${contactCenterError.message}`);
+    let contactCenter: ContactCenterRow | null;
+    try {
+      contactCenter = await prisma.contactCenter.findFirst({
+        where: { userId },
+        select: {
+          id: true,
+          status: true,
+          instanceAlias: true,
+          connectInstanceId: true,
+          accessUrl: true,
+          claimedPhoneNumber: true,
+          updatedAt: true,
+        },
+      });
+    } catch (err) {
+      throw new Error(`Failed to load contact_centers: ${messageOf(err)}`);
     }
 
     res.status(200).json({

@@ -32,6 +32,8 @@ export interface AppContextValue {
   setActiveChatSessionId: (id: string | null) => void;
   activeJobId: string | null;
   setActiveJobId: (id: string | null) => void;
+  pendingChatPrompt: string | null;
+  setPendingChatPrompt: (prompt: string | null) => void;
   awsConnection: AwsConnection | null;
   contactCenter: ContactCenterSummary | null;
   awsStatusLoading: boolean;
@@ -40,6 +42,8 @@ export interface AppContextValue {
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
+
+const AWS_STATUS_POLL_MS = 3000;
 
 function hasPhoneNumber(user: User | null): boolean {
   return Boolean(user?.phoneNumber);
@@ -52,6 +56,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [authLoading, setAuthLoading] = useState(true);
   const [activeChatSessionId, setActiveChatSessionId] = useState<string | null>(null);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
+  const [pendingChatPrompt, setPendingChatPrompt] = useState<string | null>(null);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -60,6 +65,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!user) {
         setActiveChatSessionId(null);
         setActiveJobId(null);
+        setPendingChatPrompt(null);
       }
     });
     return unsubscribe;
@@ -95,6 +101,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const { data } = await apiClient.get<AwsStatusResponse>('/api/aws/status');
       return data;
     },
+    // Poll only while the CloudFormation callback is pending; stops once VERIFIED.
+    refetchInterval: (query) =>
+      query.state.data?.connection?.status === 'PENDING_SYNC' ? AWS_STATUS_POLL_MS : false,
   });
 
   return (
@@ -111,6 +120,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setActiveChatSessionId,
         activeJobId,
         setActiveJobId,
+        pendingChatPrompt,
+        setPendingChatPrompt,
         awsConnection: awsStatusQuery.data?.connection ?? null,
         contactCenter: awsStatusQuery.data?.contactCenter ?? null,
         awsStatusLoading: awsStatusQuery.isLoading,
