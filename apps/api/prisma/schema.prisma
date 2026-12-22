@@ -1,0 +1,169 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model User {
+  id          String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  firebaseUid String   @unique @map("firebase_uid")
+  email       String   @unique
+  phoneNumber String   @unique @map("phone_number")
+  isVerified  Boolean  @default(false) @map("is_verified")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  awsConnections     AwsConnection[]
+  contactCenters     ContactCenter[]
+  chatSessions       ChatSession[]
+  provisioningJobs   ProvisioningJob[]
+  contactCenterSnaps ContactCenterSnapshot[]
+  flowRevisions      FlowRevision[]
+  day2UserSecrets    Day2UserSecret[]
+
+  @@map("users")
+}
+
+model AwsConnection {
+  id            String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId        String    @map("user_id") @db.Uuid
+  externalId    String    @unique @default(dbgenerated("uuid_generate_v4()")) @map("external_id") @db.Uuid
+  awsAccountId  String?   @map("aws_account_id")
+  iamRoleArn    String?   @map("iam_role_arn")
+  awsRegion     String    @default("us-east-1") @map("aws_region")
+  status        String
+  lastCheckedAt DateTime? @map("last_checked_at") @db.Timestamptz(6)
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user                   User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  contactCenter          ContactCenter?
+  provisioningJobs       ProvisioningJob[]
+  contactCenterSnapshots ContactCenterSnapshot[]
+
+  @@unique([userId])
+  @@map("aws_connections")
+}
+
+model ContactCenter {
+  id                  String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId              String   @map("user_id") @db.Uuid
+  awsConnectionId     String   @unique @map("aws_connection_id") @db.Uuid
+  connectInstanceId   String?  @map("connect_instance_id")
+  connectInstanceArn  String?  @map("connect_instance_arn")
+  instanceAlias       String   @map("instance_alias")
+  accessUrl           String?  @map("access_url")
+  claimedPhoneNumber  String?  @map("claimed_phone_number")
+  status              String
+  blueprintIr         Json     @map("blueprint_ir")
+  compiledConnectFlow Json     @map("compiled_connect_flow")
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  awsConnection AwsConnection @relation(fields: [awsConnectionId], references: [id], onDelete: Cascade)
+
+  @@map("contact_centers")
+}
+
+model ChatSession {
+  id               String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId           String   @map("user_id") @db.Uuid
+  messages         Json     @default("[]")
+  latestIr         Json?    @map("latest_ir")
+  compiledFlowJson Json?    @map("compiled_flow_json")
+  reactFlowGraph   Json?    @map("react_flow_graph")
+  isApproved       Boolean  @default(false) @map("is_approved")
+  isReadyToCompile Boolean  @default(false) @map("is_ready_to_compile")
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provisioningJobs ProvisioningJob[]
+
+  @@map("chat_sessions")
+}
+
+model ProvisioningJob {
+  id                   String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId               String   @map("user_id") @db.Uuid
+  awsConnectionId      String   @map("aws_connection_id") @db.Uuid
+  chatSessionId        String?  @map("chat_session_id") @db.Uuid
+  jobType              String   @map("job_type")
+  status               String
+  currentStep          String   @default("QUEUED") @map("current_step")
+  progressPercent      Int      @default(0) @map("progress_percent")
+  provisionedArtifacts Json     @default("{}") @map("provisioned_artifacts")
+  errorMessage         String?  @map("error_message")
+  diagnosticReport     Json?    @map("diagnostic_report")
+  retryCount           Int      @default(0) @map("retry_count")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user          User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  awsConnection AwsConnection        @relation(fields: [awsConnectionId], references: [id], onDelete: Cascade)
+  chatSession   ChatSession?         @relation(fields: [chatSessionId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  secrets       ProvisioningSecret[]
+
+  @@map("provisioning_jobs")
+}
+
+model ProvisioningSecret {
+  id                String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  jobId             String    @map("job_id") @db.Uuid
+  username          String
+  encryptedPassword String    @map("encrypted_password")
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  consumedAt        DateTime? @map("consumed_at") @db.Timestamptz(6)
+
+  job ProvisioningJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([jobId, username])
+  @@map("provisioning_secrets")
+}
+
+model ContactCenterSnapshot {
+  id              String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId          String   @map("user_id") @db.Uuid
+  awsConnectionId String   @map("aws_connection_id") @db.Uuid
+  instanceId      String   @map("instance_id")
+  snapshot        Json
+  updatedAt       DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  awsConnection AwsConnection @relation(fields: [awsConnectionId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, instanceId])
+  @@map("contact_center_snapshots")
+}
+
+model FlowRevision {
+  id                  String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId              String   @map("user_id") @db.Uuid
+  instanceId          String   @map("instance_id")
+  contactFlowId       String   @map("contact_flow_id")
+  previousContentJson String   @map("previous_content_json")
+  changeSummary       String?  @map("change_summary")
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, instanceId, createdAt(sort: Desc)], map: "flow_revisions_instance_idx")
+  @@map("flow_revisions")
+}
+
+model Day2UserSecret {
+  id                String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId            String   @map("user_id") @db.Uuid
+  applyId           String   @map("apply_id") @db.Uuid
+  username          String
+  encryptedPassword String   @map("encrypted_password")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([applyId], map: "day2_user_secrets_apply_idx")
+  @@map("day2_user_secrets")
+}

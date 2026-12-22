@@ -73,7 +73,7 @@ Respond only with JSON that matches the required schema.
 `.trim();
 
 /** Gemini's responseJsonSchema must not contain the $schema meta key that Zod emits. */
-function toGeminiJsonSchema(schema: z.ZodType): Record<string, unknown> {
+export function toGeminiJsonSchema(schema: z.ZodType): Record<string, unknown> {
   const { $schema: _ignored, ...jsonSchema } = z.toJSONSchema(schema) as Record<string, unknown>;
   return jsonSchema;
 }
@@ -81,7 +81,7 @@ function toGeminiJsonSchema(schema: z.ZodType): Record<string, unknown> {
 const architectJsonSchema = toGeminiJsonSchema(GeminiArchitectResponseSchema);
 const guideJsonSchema = toGeminiJsonSchema(GuideResponseSchema);
 
-const genAI = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
+export const genAI = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -99,7 +99,7 @@ function toContents(history: ChatTurn[]): Content[] {
   }));
 }
 
-async function withRetry<T>(operation: () => Promise<T>): Promise<T> {
+export async function withRetry<T>(operation: () => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await operation();

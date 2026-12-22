@@ -1,12 +1,13 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import {
-  FlowBlueprintIRSchema,
+  CompilableBlueprintSchema,
   type FlowBlueprintIR,
   type ReactFlowGraph,
 } from '@connect-ai/shared';
+import { Prisma } from '@prisma/client';
 import { requireVerifiedUser } from '../middleware/requireVerifiedUser.js';
-import { supabase } from '../lib/supabase.js';
+import { prisma } from '../lib/prisma.js';
 import {
   AiInvalidResponseError,
   AiRateLimitError,
@@ -36,12 +37,22 @@ interface StoredChatMessage extends ChatTurn {
 
 interface ChatSessionRow {
   id: string;
-  user_id: string;
+  userId: string;
   messages: StoredChatMessage[];
-  latest_ir: FlowBlueprintIR | null;
-  compiled_flow_json: ConnectFlowJson | null;
-  react_flow_graph: ReactFlowGraph | null;
-  is_approved: boolean;
+  latestIr: FlowBlueprintIR | null;
+  compiledFlowJson: ConnectFlowJson | null;
+  reactFlowGraph: ReactFlowGraph | null;
+  isApproved: boolean;
+  isReadyToCompile: boolean;
+}
+
+// Nullable Json columns must be written as SQL NULL (DbNull), not JSON null.
+function toNullableJson(value: Prisma.InputJsonValue | null) {
+  return value === null ? Prisma.DbNull : value;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 function parseBody<T extends z.ZodType>(
@@ -64,17 +75,13 @@ function parseBody<T extends z.ZodType>(
 }
 
 async function loadOwnedSession(sessionId: string, userId: string) {
-  const { data, error } = await supabase
-    .from('chat_sessions')
-    .select('*')
-    .eq('id', sessionId)
-    .eq('user_id', userId)
-    .maybeSingle<ChatSessionRow>();
-
-  if (error) {
-    throw new Error(`Failed to load chat session: ${error.message}`);
+  let row;
+  try {
+    row = await prisma.chatSession.findFirst({ where: { id: sessionId, userId } });
+  } catch (err) {
+    throw new Error(`Failed to load chat session: ${errorMessage(err)}`);
   }
-  return data;
+  return row as ChatSessionRow | null;
 }
 
 function tryCompile(ir: FlowBlueprintIR) {
@@ -106,15 +113,13 @@ chatRouter.post('/message', requireVerifiedUser, async (req: Request, res: Respo
       return;
     }
   } else {
-    const { data, error } = await supabase
-      .from('chat_sessions')
-      .insert({ user_id: userId, messages: [] })
-      .select('*')
-      .single<ChatSessionRow>();
-    if (error) {
-      throw new Error(`Failed to create chat session: ${error.message}`);
+    try {
+      session = (await prisma.chatSession.create({
+        data: { userId, messages: [] },
+      })) as unknown as ChatSessionRow;
+    } catch (err) {
+      throw new Error(`Failed to create chat session: ${errorMessage(err)}`);
     }
-    session = data;
   }
 
   const storedMessages = Array.isArray(session.messages) ? session.messages : [];
@@ -125,7 +130,7 @@ chatRouter.post('/message', requireVerifiedUser, async (req: Request, res: Respo
 
   let turn;
   try {
-    turn = await generateArchitectTurn({ mode, history, latestIr: session.latest_ir });
+    turn = await generateArchitectTurn({ mode, history, latestIr: session.latestIr });
   } catch (err) {
     if (err instanceof AiRateLimitError) {
       res.status(429).json({ code: 'AI_RATE_LIMITED' });
@@ -139,10 +144,11 @@ chatRouter.post('/message', requireVerifiedUser, async (req: Request, res: Respo
   }
 
   // POST_SETUP_GUIDE answers do not change the blueprint, so the stored design is kept as-is.
-  let latestIr = session.latest_ir;
-  let compiledFlow = session.compiled_flow_json;
-  let reactFlowGraph = session.react_flow_graph;
-  let isApproved = session.is_approved;
+  let latestIr = session.latestIr;
+  let compiledFlow = session.compiledFlowJson;
+  let reactFlowGraph = session.reactFlowGraph;
+  let isApproved = session.isApproved;
+  let isReadyToCompile = session.isReadyToCompile;
   let compileError: string | null = null;
 
   if (turn.flowBlueprintIR) {
@@ -151,6 +157,9 @@ chatRouter.post('/message', requireVerifiedUser, async (req: Request, res: Respo
     compiledFlow = result.compiled?.connectFlowJson ?? null;
     reactFlowGraph = result.compiled?.reactFlowGraph ?? null;
     compileError = result.compileError;
+    // Readiness is only granted when the model agrees and the blueprint passes the same checks as approval.
+    isReadyToCompile =
+      turn.isReadyToCompile && compileError === null && CompilableBlueprintSchema.safeParse(latestIr).success;
     // Any design change invalidates a previous approval.
     isApproved = false;
   }
@@ -161,26 +170,28 @@ chatRouter.post('/message', requireVerifiedUser, async (req: Request, res: Respo
     { role: 'assistant', content: turn.assistantMessage, createdAt: new Date().toISOString() },
   ];
 
-  const { error: updateError } = await supabase
-    .from('chat_sessions')
-    .update({
-      messages: updatedMessages,
-      latest_ir: latestIr,
-      compiled_flow_json: compiledFlow,
-      react_flow_graph: reactFlowGraph,
-      is_approved: isApproved,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', session.id);
-
-  if (updateError) {
-    throw new Error(`Failed to update chat session: ${updateError.message}`);
+  try {
+    // updateMany keeps the original behaviour: a missing row is not an error.
+    await prisma.chatSession.updateMany({
+      where: { id: session.id },
+      data: {
+        messages: updatedMessages as unknown as Prisma.InputJsonValue,
+        latestIr: toNullableJson(latestIr as Prisma.InputJsonValue | null),
+        compiledFlowJson: toNullableJson(compiledFlow as Prisma.InputJsonValue | null),
+        reactFlowGraph: toNullableJson(reactFlowGraph as Prisma.InputJsonValue | null),
+        isApproved,
+        isReadyToCompile,
+        updatedAt: new Date(),
+      },
+    });
+  } catch (err) {
+    throw new Error(`Failed to update chat session: ${errorMessage(err)}`);
   }
 
   res.status(200).json({
     sessionId: session.id,
     assistantMessage: turn.assistantMessage,
-    isReadyToCompile: turn.isReadyToCompile,
+    isReadyToCompile,
     missingInfoChecklist: turn.missingInfoChecklist,
     flowBlueprintIR: latestIr,
     reactFlowGraph,
@@ -198,12 +209,16 @@ chatRouter.post('/approve', requireVerifiedUser, async (req: Request, res: Respo
     res.status(404).json({ code: 'SESSION_NOT_FOUND' });
     return;
   }
-  if (!session.latest_ir) {
+  if (!session.latestIr) {
     res.status(409).json({ code: 'NO_BLUEPRINT' });
     return;
   }
+  if (!session.isReadyToCompile) {
+    res.status(409).json({ code: 'NOT_READY_TO_COMPILE' });
+    return;
+  }
 
-  const validation = FlowBlueprintIRSchema.safeParse(session.latest_ir);
+  const validation = CompilableBlueprintSchema.safeParse(session.latestIr);
   if (!validation.success) {
     res.status(422).json({
       code: 'INVALID_BLUEPRINT',
@@ -226,18 +241,19 @@ chatRouter.post('/approve', requireVerifiedUser, async (req: Request, res: Respo
     throw err;
   }
 
-  const { error } = await supabase
-    .from('chat_sessions')
-    .update({
-      compiled_flow_json: compiled.connectFlowJson,
-      react_flow_graph: compiled.reactFlowGraph,
-      is_approved: true,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', session.id);
-
-  if (error) {
-    throw new Error(`Failed to approve chat session: ${error.message}`);
+  try {
+    // updateMany keeps the original behaviour: a missing row is not an error.
+    await prisma.chatSession.updateMany({
+      where: { id: session.id },
+      data: {
+        compiledFlowJson: compiled.connectFlowJson as unknown as Prisma.InputJsonValue,
+        reactFlowGraph: compiled.reactFlowGraph as unknown as Prisma.InputJsonValue,
+        isApproved: true,
+        updatedAt: new Date(),
+      },
+    });
+  } catch (err) {
+    throw new Error(`Failed to approve chat session: ${errorMessage(err)}`);
   }
 
   res.status(200).json({

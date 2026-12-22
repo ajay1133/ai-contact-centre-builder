@@ -1,61 +1,56 @@
-# Low-Level Design (LLD) & Autonomous AI Build Blueprint (v2)
-## Project: AI-Driven Multi-Tenant Amazon Connect Contact Center Provisioning Platform
+# Low-Level Design (LLD) & Autonomous AI Build Blueprint (v3 — Full Reconciled Edition)
+## Project: AI-Driven Multi-Tenant Amazon Connect Contact Center Provisioning & Day-2 Management Platform
 
 ---
 
 ## 1. System Architecture & Tech Stack Overview
 
-This document outlines the complete Low-Level Design (LLD), architectural bottlenecks, mitigation strategies, database schemas, state machines, and **end-to-end sequential prompts** designed for an AI coding assistant (e.g., GitHub Copilot Agent, Cursor, Windsurf) to build the entire platform autonomously.
+This document outlines the complete Low-Level Design (LLD), architectural bottlenecks, production security hardening, database schemas, state machines, and **end-to-end sequential prompts** designed for an AI coding assistant (e.g., GitHub Copilot Agent, Cursor, Windsurf) to build and incrementally expand the platform autonomously.
 
-### 1.1 Approved Technology Stack (Phase 1 — Zero AWS Lambda on Platform Side)
-* **Frontend:** React 18+, TypeScript, Vite, Tailwind CSS, React Context API (Auth & UI state), **TanStack React Query v5** (server state & intelligent polling), `@xyflow/react` (React Flow for interactive contact flow diagrams).
+### 1.1 Approved Technology Stack (Phase 1 & Phase 1.5 — Zero AWS Lambda on Platform Side)
+* **Frontend:** React 18+, TypeScript, Vite, Tailwind CSS, React Context API (Auth & UI state), **TanStack React Query v5** (server state & intelligent polling), `@xyflow/react` (React Flow for interactive contact flow diagrams). Single-page state-driven architecture (no React Router required).
 * **Authentication & Verification:** **Firebase Authentication** (Email/Password + Email Link Verification + SMS Phone OTP verification).
-* **Backend API & Background Worker:** Standalone **Node.js (v20+) + TypeScript + Express** server running both the REST API and an in-process asynchronous queue worker (zero AWS Lambda or API Gateway required on your platform backend in Phase 1).
-* **Database & Async Queue:** **Supabase PostgreSQL** (multi-tenant relational store) + **Supabase Queues (`pgmq`)** (zero-cost PostgreSQL-native message queue replacing AWS SQS).
-* **AI Orchestration (Phase 1):** **Google Gemini SDK (`@google/genai`)** using free-tier models (`gemini-2.5-flash` with Structured Outputs / JSON Schema enforcement).
-* **Target Cloud Infrastructure (Customer AWS Account):** AWS IAM (Cross-Account Role via CloudFormation Quick-Create), Amazon Connect (`@aws-sdk/client-connect`), AWS STS (`@aws-sdk/client-sts`). *(Note: The customer's CloudFormation template uses a standard inline AWS CloudFormation Custom Resource helper solely inside the customer's AWS account to send the webhook callback back to your Express API).*
+* **Backend API & Background Worker:** Standalone **Node.js (v20+) + TypeScript + Express** server running both the REST API and an in-process asynchronous queue worker (zero AWS Lambda or API Gateway required on your platform backend).
+* **Database & Async Queue:** **Supabase PostgreSQL** (multi-tenant relational store with Row-Level Security enabled) + **Supabase Queues (`pgmq`)** (zero-cost PostgreSQL-native message queue replacing AWS SQS).
+* **AI Orchestration:** **Google Gemini SDK (`@google/genai`)** using free-tier models (`gemini-2.5-flash` with Structured Outputs / JSON Schema enforcement).
+* **Target Cloud Infrastructure (Customer AWS Account):**
+  * AWS IAM Cross-Account Role (`ConnectAIProvisionerRole`) via 1-Click CloudFormation Quick-Create.
+  * Amazon Connect (`@aws-sdk/client-connect`), AWS STS (`@aws-sdk/client-sts`), AWS CloudTrail (`@aws-sdk/client-cloudtrail`), and AWS CloudWatch Logs (`@aws-sdk/client-cloudwatch-logs`).
 
 ### 1.2 End-to-End Architecture Diagram
 
 ```text
 +-----------------------------------------------------------------------------------+
-|                                  FRONTEND (React)                                 |
+|                        FRONTEND (Single-Page React + Vite)                        |
 |  [Firebase Auth: Email + Phone OTP] ---> [React Context: Session & Tenant State]  |
 |  [AWS Onboarding: 1-Click CFN Link] ---> [React Query: Polls AWS Sync Status]     |
 |  [AI Flow Studio: Gemini Chat]      ---> [React Flow: Visual JSON Preview]        |
-|  [Provisioning Monitor]             ---> [React Query: Polls Job Progress]        |
+|  [Provisioning & Recovery Monitor]  ---> [React Query: Polls /api/provision/jobs] |
+|  [Day-2 Management Studio]          ---> [Inspects, Audits & Mutates Live Flows]  |
 +-----------------------------------------+-----------------------------------------+
                                           | HTTPS + Firebase ID Token (Bearer)
                                           v
 +-----------------------------------------------------------------------------------+
 |                     STANDALONE NODE.JS + EXPRESS SERVER (TS)                      |
 |  [Auth Middleware: Firebase Admin SDK verifies JWT & extracts uid/email/phone]    |
-|  [Tenant Controller]  [AWS STS Validator]  [Gemini Architect]  [Job Dispatcher]   |
+|  [/api/aws/*]   [/api/chat/*]   [/api/provision/*]   [/api/manage/*]              |
 +-------------------+---------------------+-------------------+---------------------+
                     |                     |                   |
                     v                     |                   v
 +-----------------------------------+     |     +-----------------------------------+
 |      SUPABASE POSTGRESQL DB       |     |     |     SUPABASE QUEUE (pgmq)         |
-|  - users                          |     |     |  - Queue: `connect_provisioning`  |
-|  - aws_connections                |     |     |  - Enqueues CREATE / RECREATE /   |
-|  - chat_sessions & flow_drafts    |     |     |    DELETE jobs with visibility    |
-|  - contact_centers                |     |     |    timeout & retry counters       |
-|  - provisioning_jobs              |     |     +-----------------+-----------------+
-+-----------------------------------+     |                       |
-                    ^                     |                       | Poll Loop (3s)
-                    |                     |                       v
-                    |                     |     +-----------------------------------+
-                    +---------------------+-----| IN-PROCESS NODE WORKER (Node/TS)  |
-                                          |     |  - Reads `pgmq` message           |
-                                          |     |  - Assumes Customer IAM Role (STS)|
-                                          +---->|  - Executes Connect Provisioning: |
-                                                |    1. Delete old (if recreate)    |
-                                                |    2. CreateInstance (async)      |
-                                                |    3. Hours of Operation          |
-                                                |    4. Queues & Routing Profiles   |
-                                                |    5. Security Profiles & Users   |
-                                                |    6. CreateContactFlow (JSON)    |
-                                                |    7. ClaimPhoneNumber (optional) |
+|  - users (RLS enabled)            |     |     |  - Queue: `connect_provisioning`  |
+|  - aws_connections (RLS enabled)  |     |     |  - Enqueues CREATE / RECREATE /   |
+|  - chat_sessions (RLS enabled)    |     |     |    DELETE / RESUME jobs           |
+|  - provisioning_jobs (RLS)        |     +-----+-----------------+-----------------+
+|  - provisioned_artifacts (RLS)    |                             | Poll Loop (3s)
+|  - contact_center_snapshots (RLS) |                             v
+|  - flow_revisions (RLS enabled)   |           +-----------------------------------+
++-----------------------------------+           | IN-PROCESS NODE WORKER (Node/TS)  |
+                    ^                           |  - Assumes Customer IAM Role (STS)|
+                    +---------------------------|  - Provisions Connect Resources   |
+                                                |  - Runs CloudTrail/CW Auto-Debug  |
+                                                |  - Encrypts Temp Passwords (GCM)  |
                                                 +-----------------+-----------------+
                                                                   |
                                                                   v
@@ -63,384 +58,463 @@ This document outlines the complete Low-Level Design (LLD), architectural bottle
                                                 |       CUSTOMER AWS ACCOUNT        |
                                                 |  - Cross-Account IAM Role         |
                                                 |  - Amazon Connect Instance        |
+                                                |  - CloudTrail & CloudWatch Logs   |
                                                 +-----------------------------------+
 ```
 
 ---
 
-## 2. Component-Level Design
+## 2. Component-Level Design & Security Hardening
 
 ### 2.1 Identity & Verification Layer (Firebase Auth + Express Middleware)
 * **Responsibility:** Ensures every user has a verified email address AND a verified mobile phone number before accessing AWS onboarding or AI generation features.
 * **Flow:**
-  1. User signs up with Email & Password in React using Firebase Client SDK (`createUserWithEmailAndPassword`).
-  2. Frontend triggers `sendEmailVerification(user)` and gates dashboard access until `user.emailVerified === true`.
-  3. User enters phone number; Firebase `RecaptchaVerifier` + `linkWithPhoneNumber` (or `PhoneAuthProvider`) sends SMS OTP.
-  4. Upon OTP confirmation, the user's Firebase JWT (`idToken`) contains both `email_verified: true` and `phone_number`.
-  5. Express middleware calls `admin.auth().verifyIdToken(token)`, verifies both claims exist, and upserts the user record into Supabase `users` table.
+  1. User signs up with Email & Password in React using Firebase Client SDK (`createUserWithEmailAndPassword`) and verifies via `sendEmailVerification(user)`.
+  2. User verifies phone number via Firebase `RecaptchaVerifier` + `linkWithPhoneNumber` SMS OTP.
+  3. Express middleware calls `admin.auth().verifyIdToken(token)`, enforces `email_verified === true` and `phone_number != null`, and upserts the user record into Supabase `users`.
 
 ### 2.2 Zero-Friction AWS Account Sync (CloudFormation Quick-Create + STS)
-* **Responsibility:** Non-technical founders cannot write IAM trust policies. We automate IAM role creation using a 1-click AWS CloudFormation Quick-Create URL that calls back directly to your Express server.
-* **Mechanics:**
-  1. Express generates a cryptographically random `external_id` (UUIDv4) stored in `aws_connections` with status `PENDING_SYNC`.
-  2. Frontend opens a pre-populated URL:
-     `https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=<S3_PUBLIC_TEMPLATE_URL>&stackName=ConnectAI-Setup&param_ExternalId=<UUID>&param_PlatformAccountId=<OUR_AWS_ACCOUNT_ID>&param_WebhookUrl=<EXPRESS_PUBLIC_WEBHOOK_URL>`
-  3. CloudFormation creates an IAM Role (`ConnectAIProvisionerRole`) in the customer's AWS account trusting our AWS Account ID with condition `sts:ExternalId = <UUID>`, and triggers a CloudFormation Custom Resource that POSTs `{ externalId, roleArn, awsAccountId, region }` to `POST /api/aws/webhook` on your Express server.
-  4. Express immediately runs `STS:AssumeRole` to validate credentials and runs `Connect:ListInstances` to check if the account already has an active Connect instance.
-  5. React Query (`refetchInterval: 3000`) detects `status === 'VERIFIED'` and unlocks the AI Studio.
-  6. *(Local Dev Convenience)* Since localhost isn't reachable by AWS webhooks without a tunnel (like ngrok/cloudflared), the UI also provides a 1-click **"Paste Role ARN"** fallback (`POST /api/aws/manual-sync`) that works seamlessly on `localhost`.
+* **Responsibility:** Automates IAM role creation (`ConnectAIProvisionerRole`) using a 1-click AWS CloudFormation Quick-Create URL with a unique `external_id` (UUIDv4).
+* **Callback & Local Dev Fallback:** Supports both automated webhook callback (`POST /api/aws/webhook`) via CloudFormation Custom Resource and manual `RoleArn` paste for `localhost` development without a tunnel.
+* **Least-Privilege IAM Policy:** Scoped specifically to required Amazon Connect actions, `iam:CreateServiceLinkedRole` conditioned on `iam:AWSServiceName = connect.amazonaws.com`, `s3`/`kms` resources prefixed with `amazon-connect-*`, and read-only `cloudtrail:LookupEvents` + `logs:FilterLogEvents` on `/aws/connect/*`.
 
-### 2.3 Conversational AI Architect & Deterministic Flow Compiler
-* **Responsibility:** Translates vague natural language requests into validated Amazon Connect Flow JSON without hallucinating broken block pointers.
-* **Two-Stage Pipeline:**
-  * **Stage A: Gemini Conversation & Structured IR Generation (`gemini-2.5-flash`)**
-    * System prompt instructs Gemini to act as a Solutions Architect. It asks concise, targeted follow-up questions covering: (1) Business use case & greeting, (2) Team roles & headcount (e.g., Admin, Senior Agents, Junior Agents), (3) Queues & Operating Hours, and (4) Phase 2 Lex Voice Bot placeholder toggle.
-    * Uses Gemini's `responseSchema` (JSON Schema) so every assistant turn returns:
-      ```json
-      {
-        "assistantMessage": "string",
-        "isReadyToCompile": true,
-        "missingInfoChecklist": ["string"],
-        "flowBlueprintIR": {
-          "instanceAliasPrefix": "acme-support",
-          "timezone": "America/New_York",
-          "welcomeGreeting": "Thank you for calling Acme Support.",
-          "roles": [
-            { "roleName": "Admin", "count": 1, "securityProfile": "Admin" },
-            { "roleName": "Senior Executive", "count": 2, "securityProfile": "Agent" },
-            { "roleName": "Junior Executive", "count": 7, "securityProfile": "Agent" }
-          ],
-          "queues": [
-            { "name": "Tier1_Support", "description": "General inquiries" },
-            { "name": "Escalations", "description": "Senior executive queue" }
-          ],
-          "routingRules": [
-            { "dtmfKey": "1", "label": "General Support", "targetQueue": "Tier1_Support" },
-            { "dtmfKey": "2", "label": "Billing & Escalations", "targetQueue": "Escalations" }
-          ],
-          "enableLexPlaceholder": false
-        }
-      }
-      ```
-  * **Stage B: Deterministic TypeScript Compiler (`flowCompiler.ts`)**
-    * Takes `flowBlueprintIR` and generates:
-      1. **Amazon Connect Flow JSON:** Valid AWS Connect Flow Language (`Version: "2019-10-30"`) with real UUIDv4 `Identifier` blocks (`MessageParticipant`, `GetParticipantInput`, `SetWorkingQueue`, `TransferToQueue`, `DisconnectParticipant`), guaranteeing 100% valid `Transitions` and `Metadata` coordinates.
-      2. **React Flow Graph (`nodes[]`, `edges[]`):** Visual nodes and edges so the user sees an interactive diagram on screen and can click **Approve & Deploy**.
+### 2.3 AI Architect & Deterministic Flow Compiler
+* **Structured Output (`FlowBlueprintIR`):** Gemini (`gemini-2.5-flash`) never writes raw Amazon Connect Flow Language JSON directly. Instead, it populates a validated `FlowBlueprintIR` JSON schema and sets `isReadyToCompile: true` only when all required queues, roles, hours, and routing rules are confirmed.
+* **Backend Guard:** Both frontend UI controls and `POST /api/provision` enforce `isReadyToCompile === true` and re-validate `FlowBlueprintIRSchema` before enqueuing any provisioning job.
+* **Deterministic Compiler:** Converts `FlowBlueprintIR` into valid Amazon Connect Flow JSON with guaranteed UUID block identifiers and valid `NextAction` transitions.
 
-### 2.4 In-Process Asynchronous Provisioning Worker (Supabase Queue `pgmq`)
-* **Responsibility:** Executes long-running AWS infrastructure creation reliably inside the Express Node.js process without blocking HTTP threads.
-* **Queue Design (`pgmq`):**
-  * Uses PostgreSQL extension `pgmq` (`SELECT pgmq.create('connect_provisioning');`).
-  * **Enforce 1-Instance Rule:** Before enqueueing a `CREATE` job, Express checks `contact_centers` for `aws_connection_id`. If an active center exists and `action !== 'RECREATE'`, the API rejects with `409 Conflict`. If `action === 'RECREATE'`, the worker first runs `DeleteInstance` and waits until `DescribeInstance` returns `ResourceNotFoundException` before creating the new instance.
-  * **Graceful Shutdown & Idempotency:** Each job stores `current_step` and `provisioned_artifacts` (JSONB) in `provisioning_jobs`. If the Node server restarts mid-provisioning, `pgmq`'s visibility timeout (`300s`) makes the message reappear and the worker resumes from the saved step.
+### 2.4 Credential Encryption & Burn-After-Read Protection
+* **At-Rest Encryption:** Worker encrypts generated agent temporary passwords using AES-256-GCM (`CREDENTIALS_ENCRYPTION_KEY` from `.env`) before writing to `provisioned_artifacts`.
+* **Burn-After-Read:** On the first terminal read of `GET /api/provision/jobs/:jobId` (or `POST /api/provision/jobs/:jobId/reveal-credentials`) while `credentials_viewed_at IS NULL`, the API decrypts passwords in memory, returns them once, overwrites stored password values with `"[REDACTED_AFTER_VIEW]"`, and stamps `credentials_viewed_at = NOW()`.
+
+### 2.5 Supabase Row-Level Security (RLS)
+* **Zero Public Exposure:** RLS (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY;`) is enabled on all tables (`users`, `aws_connections`, `chat_sessions`, `provisioning_jobs`, `provisioned_artifacts`, `contact_center_snapshots`, `flow_revisions`) with zero permissive `anon` policies. Only the Express server using `SUPABASE_SERVICE_ROLE_KEY` can read/write data.
+
+### 2.6 Self-Healing Provisioning Debugger (CloudTrail + CloudWatch + Gemini)
+* **Automated Diagnosis:** When any AWS SDK call fails during provisioning (`retry_count < 2`), the worker transitions the job to `DIAGNOSING`, queries `CloudTrail:LookupEvents` (last 10 mins) and `CloudWatchLogs:FilterLogEvents` (`/aws/connect/<alias>`), strips sensitive 12-digit account IDs and ARNs, and asks Gemini (`gemini-2.5-flash`) for a `DiagnosticReport`.
+* **Guardrailed Auto-Fix (`AUTO_FIXING`):**
+  * `APPEND_ALIAS_SUFFIX`: Resolves `ResourceInUseException` alias collisions automatically.
+  * `PATCH_FLOW_BLUEPRINT`: Patches invalid flow structure and recompiles deterministic Flow JSON.
+  * `SKIP_PHONE_NUMBER`: Gracefully skips PSTN phone claiming if blocked by regional KYC compliance, completing setup with softphone/web routing.
+* **Guided Recovery (`NEEDS_USER_ACTION`):** For non-auto-fixable issues (missing IAM permissions, service quota limits, new AWS account billing holds), pauses the job with step-by-step founder instructions and enables one-click resume via `POST /api/provision/jobs/:jobId/resume`.
 
 ---
 
-## 3. Database Schema (Supabase PostgreSQL)
+## 3. PostgreSQL + `pgmq` Database Schema
 
+### 3.1 Migration `001_initial_schema.sql`
 ```sql
--- Enable required extensions
-create extension if not exists "uuid-ossp";
-create extension if not exists "pgmq";
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+CREATE EXTENSION IF NOT EXISTS pgmq;
 
--- Create queue
-select pgmq.create('connect_provisioning');
+SELECT pgmq.create('connect_provisioning');
 
--- 1. Users table (synced from Firebase Auth)
-create table public.users (
-  id uuid primary key default uuid_generate_v4(),
-  firebase_uid text unique not null,
-  email text unique not null,
-  phone_number text unique not null,
-  is_verified boolean not null default false,
-  created_at timestamptz not null default now()
+CREATE TABLE IF NOT EXISTS users (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  firebase_uid TEXT UNIQUE NOT NULL,
+  email TEXT UNIQUE NOT NULL,
+  phone_number TEXT NOT NULL,
+  email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  phone_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 2. Customer AWS Connections (1 active connection per user in MVP)
-create table public.aws_connections (
-  id uuid primary key default uuid_generate_v4(),
-  user_id uuid not null references public.users(id) on delete cascade,
-  external_id uuid unique not null default uuid_generate_v4(),
-  aws_account_id text,
-  iam_role_arn text,
-  aws_region text not null default 'us-east-1',
-  status text not null check (status in ('PENDING_SYNC', 'VERIFIED', 'INVALID_PERMISSIONS', 'DISCONNECTED')),
-  last_checked_at timestamptz,
-  created_at timestamptz not null default now(),
-  unique(user_id)
+CREATE TABLE IF NOT EXISTS aws_connections (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  aws_account_id TEXT,
+  role_arn TEXT,
+  external_id TEXT UNIQUE NOT NULL,
+  region TEXT NOT NULL DEFAULT 'us-east-1',
+  status TEXT NOT NULL DEFAULT 'PENDING_SYNC' CHECK (status IN ('PENDING_SYNC', 'VERIFIED', 'ERROR')),
+  existing_instance_id TEXT,
+  existing_instance_alias TEXT,
+  last_checked_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(user_id)
 );
 
--- 3. Contact Centers (Enforces strictly 1 active contact center per AWS account)
-create table public.contact_centers (
-  id uuid primary key default uuid_generate_v4(),
-  user_id uuid not null references public.users(id) on delete cascade,
-  aws_connection_id uuid not null references public.aws_connections(id) on delete cascade,
-  connect_instance_id text,
-  connect_instance_arn text,
-  instance_alias text not null,
-  access_url text,
-  claimed_phone_number text,
-  status text not null check (status in ('PROVISIONING', 'ACTIVE', 'DELETING', 'FAILED')),
-  blueprint_ir jsonb not null,
-  compiled_connect_flow jsonb not null,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
-  unique(aws_connection_id)
+CREATE TABLE IF NOT EXISTS chat_sessions (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  messages JSONB NOT NULL DEFAULT '[]'::jsonb,
+  current_blueprint JSONB,
+  is_ready_to_compile BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 4. AI Chat Sessions & Draft Flows
-create table public.chat_sessions (
-  id uuid primary key default uuid_generate_v4(),
-  user_id uuid not null references public.users(id) on delete cascade,
-  messages jsonb not null default '[]'::jsonb,
-  latest_ir jsonb,
-  compiled_flow_json jsonb,
-  react_flow_graph jsonb,
-  is_approved boolean not null default false,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+CREATE TABLE IF NOT EXISTS provisioning_jobs (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  aws_connection_id UUID NOT NULL REFERENCES aws_connections(id) ON DELETE CASCADE,
+  chat_session_id UUID REFERENCES chat_sessions(id) ON DELETE SET NULL,
+  action TEXT NOT NULL CHECK (action IN ('CREATE', 'RECREATE', 'DELETE')),
+  status TEXT NOT NULL DEFAULT 'QUEUED' CHECK (status IN ('QUEUED', 'RUNNING', 'DIAGNOSING', 'AUTO_FIXING', 'NEEDS_USER_ACTION', 'COMPLETED', 'FAILED')),
+  current_step TEXT DEFAULT 'Initializing...',
+  progress_percent INTEGER NOT NULL DEFAULT 0,
+  logs JSONB NOT NULL DEFAULT '[]'::jsonb,
+  error_message TEXT,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  diagnostic_report JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 5. Provisioning Jobs (Tracks async worker state for React Query polling)
-create table public.provisioning_jobs (
-  id uuid primary key default uuid_generate_v4(),
-  user_id uuid not null references public.users(id) on delete cascade,
-  aws_connection_id uuid not null references public.aws_connections(id) on delete cascade,
-  chat_session_id uuid not null references public.chat_sessions(id),
-  job_type text not null check (job_type in ('CREATE', 'RECREATE', 'DELETE')),
-  status text not null check (status in ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED')),
-  current_step text not null default 'QUEUED',
-  progress_percent int not null default 0,
-  provisioned_artifacts jsonb not null default '{}'::jsonb,
-  error_message text,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+CREATE TABLE IF NOT EXISTS provisioned_artifacts (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  job_id UUID UNIQUE NOT NULL REFERENCES provisioning_jobs(id) ON DELETE CASCADE,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  instance_id TEXT NOT NULL,
+  instance_alias TEXT NOT NULL,
+  access_url TEXT NOT NULL,
+  claimed_phone_number TEXT,
+  created_users JSONB NOT NULL DEFAULT '[]'::jsonb,
+  credentials_viewed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- RPC wrappers for Supabase JS client to interact with pgmq
+CREATE OR REPLACE FUNCTION enqueue_provision_job(payload JSONB)
+RETURNS BIGINT LANGUAGE sql SECURITY DEFINER AS $$
+  SELECT pgmq.send('connect_provisioning', payload);
+$$;
+
+CREATE OR REPLACE FUNCTION read_provision_job(vt INTEGER DEFAULT 300)
+RETURNS TABLE(msg_id BIGINT, read_ct INTEGER, enqueued_at TIMESTAMPTZ, vt_ts TIMESTAMPTZ, message JSONB)
+LANGUAGE sql SECURITY DEFINER AS $$
+  SELECT msg_id, read_ct, enqueued_at, vt, message FROM pgmq.read('connect_provisioning', vt, 1);
+$$;
+
+CREATE OR REPLACE FUNCTION archive_provision_job(p_msg_id BIGINT)
+RETURNS BOOLEAN LANGUAGE sql SECURITY DEFINER AS $$
+  SELECT pgmq.archive('connect_provisioning', p_msg_id);
+$$;
+```
+
+### 3.2 Migration `002_security_and_diagnostics.sql`
+```sql
+ALTER TABLE provisioning_jobs
+  ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS diagnostic_report JSONB;
+
+ALTER TABLE provisioned_artifacts
+  ADD COLUMN IF NOT EXISTS credentials_viewed_at TIMESTAMPTZ;
+
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE aws_connections ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chat_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE provisioning_jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE provisioned_artifacts ENABLE ROW LEVEL SECURITY;
+```
+
+### 3.3 Migration `003_day2_management_and_revisions.sql`
+```sql
+CREATE TABLE IF NOT EXISTS contact_center_snapshots (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  aws_connection_id UUID NOT NULL REFERENCES aws_connections(id) ON DELETE CASCADE,
+  instance_id TEXT NOT NULL,
+  snapshot JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(user_id, instance_id)
+);
+
+CREATE TABLE IF NOT EXISTS flow_revisions (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  instance_id TEXT NOT NULL,
+  contact_flow_id TEXT NOT NULL,
+  previous_content_json TEXT NOT NULL,
+  change_summary TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE contact_center_snapshots ENABLE ROW LEVEL SECURITY;
+ALTER TABLE flow_revisions ENABLE ROW LEVEL SECURITY;
 ```
 
 ---
 
-## 4. Technical Bottlenecks & Engineering Mitigations
+## 4. Key Engineering Bottlenecks & Mitigations
 
-| # | Bottleneck / Failure Mode | Root Cause | Concrete Engineering Mitigation |
-| :--- | :--- | :--- | :--- |
-| **1** | **Amazon Connect `CreateInstance` takes 2–5 minutes** | AWS provisions underlying telephony, directory, and S3 storage asynchronously. HTTP requests time out at 30s. | In-process Node worker calls `CreateInstance`, stores `InstanceId` in `provisioning_jobs.provisioned_artifacts`, and polls `DescribeInstance` with exponential backoff (10s -> 20s) until `InstanceStatus === 'ACTIVE'`. Frontend uses React Query (`refetchInterval: 4000`) to display live step progress. |
-| **2** | **STS Temporary Credential Expiration (15–60 mins)** | `AssumeRole` credentials expire mid-job if retries or deletion take longer than expected. | Create a helper `getConnectClientForTenant(roleArn, externalId)` that caches STS credentials with a 5-minute safety buffer and automatically refreshes them before any AWS SDK call. |
-| **3** | **AWS Service Quota & Alias Collision on Recreate** | Default AWS accounts allow only 1–2 Connect instances per region. Deleting an instance takes 1–3 minutes; immediate recreation with the same alias fails with `ResourceConflictException`. | On `RECREATE`, worker calls `DeleteInstance`, polls `DescribeInstance` until `ResourceNotFoundException` is thrown, waits an additional 15-second cooldown, and appends a random 4-char suffix to `InstanceAlias` (e.g., `acme-support-x9k2`). |
-| **4** | **LLM Hallucinating Invalid Connect Flow JSON** | Amazon Connect's Flow JSON requires exact UUID references in `Transitions.NextAction` and valid AWS parameter schemas. Raw LLM JSON fails `CreateContactFlow` 90% of the time. | Gemini **never** outputs AWS Connect Flow JSON directly. Gemini outputs a strict Zod-validated `FlowBlueprintIR`. Our deterministic TypeScript `FlowCompiler` builds the AWS JSON and auto-wires all UUIDs. |
-| **5** | **Free Gemini SDK Rate Limits (RPM / TPM)** | Free tier Gemini API keys enforce strict Requests-Per-Minute (RPM) limits (~15 RPM on Flash). | Implement: (1) Frontend input debouncing, (2) Server-side token truncation (send only the last 10 conversation turns + current `FlowBlueprintIR` state), and (3) Exponential backoff retry on HTTP `429 RESOURCE_EXHAUSTED`. |
-| **6** | **Supabase Queue (`pgmq`) Worker Polling & Concurrency** | Naive tight polling loops exhaust Postgres connections, or simultaneous jobs block the Node event loop. | Run a single sequential `while (!isShuttingDown)` async loop in Node using `pgmq.read('connect_provisioning', 300, 1)`. When queue is empty, await a 3000ms timer. Register `SIGINT`/`SIGTERM` handlers to finish current step cleanly before exit. |
-| **7** | **Phone Number Claiming Restrictions by Region** | `ClaimPhoneNumber` succeeds automatically in US/UK/AU, but fails in regulated countries (e.g., India) without manual KYC documents. | Wrap `SearchAvailablePhoneNumbers` + `ClaimPhoneNumber` in a non-fatal `try/catch` block as the final provisioning step. If AWS rejects due to regulatory requirements, mark the Connect instance `ACTIVE` anyway and display a Guided Concierge notice explaining how to test via browser softphone or upload KYC in AWS Console. |
-| **8** | **Localhost Webhook Unreachability During Development** | AWS CloudFormation cannot POST a webhook to `http://localhost:4000` unless exposed via a public URL/tunnel. | Support **both** automatic webhook callback (when `PUBLIC_API_URL` is configured via ngrok/production domain) AND a 1-click **"Paste Role ARN"** sync box in the UI for instant local development without tunnels. |
-
----
-
-## 5. Step-by-Step Autonomous Copilot Prompts
-
-> **Instructions for Developer:** Create an empty repository folder (e.g., `connect-ai-builder`), place this `low-level-design.md` file in the root directory, open it in your AI IDE (VS Code + Copilot Agent or Cursor), and paste **Prompts 1 through 9** sequentially.
+| # | Bottleneck / Failure Mode | Mitigation Strategy |
+| :--- | :--- | :--- |
+| **1** | **Async `CreateInstance` Latency (2–5 mins)** | Enqueue job in `pgmq`; worker polls `DescribeInstance` until `ACTIVE` while React Query polls `GET /api/provision/jobs/:jobId` every 3s. |
+| **2** | **STS Temporary Token Expiration (1 hr)** | Refresh temporary credentials via `AssumeRole` immediately before starting a job or long retry step. |
+| **3** | **LLM Hallucinated Flow JSON Syntax** | Gemini generates simplified `FlowBlueprintIR`; deterministic TypeScript compiler generates valid Amazon Connect Flow JSON with verified UUIDs. |
+| **4** | **Alias Collision on Delete & Recreate** | Worker verifies old instance deletion completes and auto-appends a 4-char random suffix if `ResourceInUseException` occurs. |
+| **5** | **Regional Phone Number KYC Blocks** | `ClaimPhoneNumber` is isolated in try/catch; regional compliance rejections trigger `SKIP_PHONE_NUMBER` auto-heal so softphone/web setup still completes. |
+| **6** | **Plaintext Password Exposure** | Encrypt generated passwords with AES-256-GCM at rest and redact immediately after the first terminal read (`credentials_viewed_at`). |
+| **7** | **Public PostgREST Table Exposure** | Enable Row-Level Security (RLS) on all Supabase tables with zero `anon` policies; backend accesses DB strictly via `SERVICE_ROLE_KEY`. |
+| **8** | **Vague AWS SDK Errors for Non-Technical Founders** | Worker assumes role to inspect CloudTrail + CloudWatch Logs, sanitizes PII/ARNs, and uses Gemini to auto-fix or produce founder-friendly recovery steps. |
 
 ---
 
-### Prompt 1: Monorepo Initialization & Shared TypeScript Contracts
+## 5. Sequential Copilot Build Prompts (Phase 1 Core: Prompts 1–9)
+
+> **Instructions for AI Assistant:** Execute each prompt in order. Do not leave placeholder `TODO` comments. Verify TypeScript compilation after every step.
+
+### Prompt 1: Monorepo Initialization & Shared Types (`packages/shared`)
 ```text
-Read `low-level-design.md` in the root directory to understand the full architecture (React + Express + Firebase Auth + Supabase Postgres/pgmq + Gemini SDK + Amazon Connect, with zero platform AWS Lambda in Phase 1).
+Initialize a TypeScript monorepo with workspaces `apps/web`, `apps/api`, and `packages/shared`.
+1. Configure root `package.json`, `tsconfig.base.json`, and workspace scripts (`dev`, `build`, `typecheck`).
+2. In `packages/shared/src/types.ts`, define and export Zod schemas and TypeScript types for:
+   - `UserRoleConfig`: `{ roleType: 'ADMIN' | 'SENIOR_EXEC' | 'JUNIOR_EXEC', count: number, usernames?: string[] }`
+   - `FlowNodeIR` & `FlowEdgeIR` & `FlowBlueprintIRSchema` (`instanceAlias`, `region`, `timezone`, `greetingMessage`, `queues`, `roles`, `enableLexFallback`, `claimPhoneNumber`, `phoneCountryCode`, `nodes`, `edges`)
+   - `ArchitectChatResponseSchema`: `{ replyMessage: string, followUpQuestions: string[], isReadyToCompile: boolean, blueprint: FlowBlueprintIR }`
+   - `ProvisioningJobStatus`: `'QUEUED' | 'RUNNING' | 'DIAGNOSING' | 'AUTO_FIXING' | 'NEEDS_USER_ACTION' | 'COMPLETED' | 'FAILED'`
+   - `ProvisioningJob`, `ProvisionedArtifact`, `AwsConnectionStatus`
+3. Create `.env.example` in `apps/api` (`PORT`, `PUBLIC_API_URL`, `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, `PLATFORM_AWS_ACCESS_KEY_ID`, `PLATFORM_AWS_SECRET_ACCESS_KEY`, `PLATFORM_AWS_ACCOUNT_ID`, `CFN_TEMPLATE_S3_URL`, `CREDENTIALS_ENCRYPTION_KEY`) and `apps/web` (`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_API_BASE_URL`).
+4. Install all required dependencies and verify `packages/shared` compiles cleanly.
+```
 
-Execute Prompt 1:
-1. Create a TypeScript monorepo with root `package.json` workspaces (`apps/web`, `apps/api`, `packages/shared`) and root scripts (`dev` using `concurrently` to run both Express API and Vite web app, and `build`).
-2. Inside `packages/shared/src/types.ts`, define and export strict TypeScript interfaces and Zod validation schemas for:
-   - `UserProfile` (`id`, `firebaseUid`, `email`, `phoneNumber`, `isVerified`)
-   - `AwsConnection` (`id`, `userId`, `externalId`, `awsAccountId`, `iamRoleArn`, `awsRegion`, `status`: `'PENDING_SYNC' | 'VERIFIED' | 'INVALID_PERMISSIONS' | 'DISCONNECTED'`)
-   - `AgentRoleSpec` (`roleName`: string, `count`: number, `securityProfile`: `'Admin' | 'Agent' | 'QualityAnalyst'`)
-   - `QueueSpec` (`name`: string, `description`: string)
-   - `RoutingRuleSpec` (`dtmfKey`: string, `label`: string, `targetQueue`: string)
-   - `FlowBlueprintIR` (`instanceAliasPrefix`: string, `timezone`: string, `welcomeGreeting`: string, `roles`: AgentRoleSpec[], `queues`: QueueSpec[], `routingRules`: RoutingRuleSpec[], `enableLexPlaceholder`: boolean)
-   - `GeminiArchitectResponse` (`assistantMessage`: string, `isReadyToCompile`: boolean, `missingInfoChecklist`: string[], `flowBlueprintIR`: FlowBlueprintIR)
-   - `ReactFlowGraph` (`nodes`: Array<{ id: string; type?: string; position: { x: number; y: number }; data: { label: string; details?: string } }>, `edges`: Array<{ id: string; source: string; target: string; label?: string }>)
-   - `ProvisioningJob` (`id`, `jobType`: `'CREATE' | 'RECREATE' | 'DELETE'`, `status`: `'QUEUED' | 'RUNNING' | 'COMPLETED' | 'FAILED'`, `currentStep`: string, `progressPercent`: number, `provisionedArtifacts`: Record<string, any>, `errorMessage`?: string)
-3. Create `.env.example` files in both `apps/api` and `apps/web` listing all required Firebase, Supabase, Gemini API, Express `PUBLIC_API_URL`, and Platform AWS IAM credentials.
-4. Install all required dependencies in `apps/api` (`express`, `cors`, `dotenv`, `zod`, `firebase-admin`, `@supabase/supabase-js`, `@google/genai`, `@aws-sdk/client-sts`, `@aws-sdk/client-connect`, `uuid`) and `apps/web` (`react`, `react-dom`, `firebase`, `@tanstack/react-query`, `@xyflow/react`, `lucide-react`, `axios`, `tailwindcss`).
+### Prompt 2: Supabase SQL Migrations & Least-Privilege CloudFormation Template (`infra/`)
+```text
+1. Create `supabase/migrations/001_initial_schema.sql` and `supabase/migrations/002_security_and_diagnostics.sql` matching Section 3 of `low-level-design.md`, including `pgmq` queue creation (`connect_provisioning`), RPC helper functions (`enqueue_provision_job`, `read_provision_job`, `archive_provision_job`), `credentials_viewed_at`, `diagnostic_report`, and `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` on all tables.
+2. Create `infra/aws-onboarding-cfn.yaml` defining:
+   - Parameters: `ExternalId`, `PlatformAccountId`, `WebhookUrl`.
+   - IAM Role `ConnectAIProvisionerRole` trusting `PlatformAccountId` with `sts:ExternalId` condition.
+   - Least-privilege inline policies allowing required Amazon Connect lifecycle APIs (`CreateInstance`, `DescribeInstance`, `DeleteInstance`, `ListInstances`, `CreateContactFlow`, `CreateQueue`, `CreateRoutingProfile`, `CreateSecurityProfile`, `CreateUser`, `SearchAvailablePhoneNumbers`, `ClaimPhoneNumber`, `AssociatePhoneNumberContactFlow`, `ListHoursOfOperations`), `iam:CreateServiceLinkedRole` conditioned on `iam:AWSServiceName = connect.amazonaws.com`, `s3`/`kms` scoped to `amazon-connect-*`, and read-only `cloudtrail:LookupEvents` + `logs:FilterLogEvents` on `/aws/connect/*`.
+   - An inline Python Custom Resource Lambda inside the customer account that POSTs `{ externalId, roleArn, awsAccountId, region }` to `WebhookUrl` on stack Create/Update.
+```
+
+### Prompt 3: Express Server Scaffold, Firebase Auth Middleware & AES-256-GCM Crypto (`apps/api`)
+```text
+Set up `apps/api` as a standalone Node.js + TypeScript + Express server:
+1. Initialize `firebase-admin` using `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and `FIREBASE_PRIVATE_KEY` (replacing escaped `\\n` with `\n`).
+2. Create `apps/api/src/middleware/authMiddleware.ts` that verifies `Authorization: Bearer <token>`, requires `email_verified === true` and `phone_number` present, upserts the user in Supabase `users`, and attaches `req.user`.
+3. Create `apps/api/src/utils/crypto.ts` implementing `encryptSecret(plainText)` and `decryptSecret(cipherPayload)` using Node's native `crypto` `aes-256-gcm` with `CREDENTIALS_ENCRYPTION_KEY`.
+4. Configure Express JSON body parsing, CORS, healthcheck `GET /api/health`, and clean server startup.
+```
+
+### Prompt 4: AWS Onboarding & STS Validation Routes (`apps/api/src/routes/aws.ts`)
+```text
+Implement AWS account onboarding and STS validation in `apps/api`:
+1. Create `apps/api/src/services/awsStsService.ts` that assumes `roleArn` with `externalId` via `@aws-sdk/client-sts` and runs `ConnectClient.send(new ListInstancesCommand({}))` to check for existing Amazon Connect instances.
+2. Create `apps/api/src/routes/aws.ts` mounted at `/api/aws`:
+   - `GET /api/aws/onboarding-url` (authenticated): generates/fetches `external_id` in `aws_connections` and returns the pre-filled AWS CloudFormation Quick-Create URL plus `externalId`.
+   - `POST /api/aws/webhook` (public, validated by `externalId` match): receives CloudFormation callback `{ externalId, roleArn, awsAccountId, region }`, validates via `awsStsService`, and updates `aws_connections` to `VERIFIED` along with any `existing_instance_id`.
+   - `POST /api/aws/manual-sync` (authenticated): allows pasting `roleArn` and `region` directly for local dev without a webhook tunnel, runs `awsStsService`, and marks `VERIFIED`.
+   - `GET /api/aws/status` (authenticated): returns current `aws_connections` row.
+```
+
+### Prompt 5: Gemini AI Flow Architect & Deterministic Connect Flow Compiler (`apps/api`)
+```text
+Implement the conversational AI contact center architect and deterministic Amazon Connect Flow JSON compiler in `apps/api`:
+1. Create `apps/api/src/services/geminiArchitectService.ts` using `@google/genai` (`gemini-2.5-flash`) with Structured Outputs enforcing `ArchitectChatResponseSchema`. Guide non-technical startup founders step-by-step through roles, hours, greeting, and optional Lex/Gemini voice fallback, setting `isReadyToCompile: true` only when complete.
+2. Create `apps/api/src/services/connectFlowCompiler.ts` that deterministically compiles `FlowBlueprintIR` into valid Amazon Connect Flow JSON (`Version: "2019-10-30"`, valid `StartAction`, UUID block `Identifier`s, `MessageParticipant`, `TransferToQueue`, `DisconnectParticipant`, and valid `Transitions`).
+3. Create `apps/api/src/routes/chat.ts` mounted at `/api/chat` (authenticated):
+   - `POST /api/chat/message`: appends user message to `chat_sessions`, calls `geminiArchitectService`, saves updated `blueprint` and `is_ready_to_compile`, and returns the structured response.
+   - `GET /api/chat/session`: loads the active session.
+```
+
+### Prompt 6: Provisioning Routes, Burn-After-Read Credentials & In-Process `pgmq` Worker (`apps/api`)
+```text
+Implement job submission, burn-after-read credential retrieval, and the background `pgmq` worker in `apps/api`:
+1. Create `apps/api/src/routes/provision.ts` mounted at `/api/provision` (authenticated):
+   - `POST /api/provision/start`: validates `action` (`'CREATE' | 'RECREATE' | 'DELETE'`), verifies the user's `chat_sessions.is_ready_to_compile === true` and re-validates `FlowBlueprintIRSchema` (for `CREATE`/`RECREATE`), inserts a `QUEUED` row in `provisioning_jobs`, and calls `enqueue_provision_job` RPC.
+   - `GET /api/provision/jobs/:jobId`: returns job status, progress, logs, `diagnostic_report`, and artifact. When status is `COMPLETED`, if `provisioned_artifacts.credentials_viewed_at` is null, decrypts `created_users` passwords via `decryptSecret`, returns them once, overwrites stored passwords with `"[REDACTED_AFTER_VIEW]"`, and sets `credentials_viewed_at = NOW()`.
+   - `POST /api/provision/jobs/:jobId/reveal-credentials`: explicit alias for one-time credential reveal.
+2. Create `apps/api/src/services/provisioningWorker.ts`:
+   - Polls `read_provision_job` every 3 seconds (with graceful `SIGINT`/`SIGTERM` shutdown).
+   - Assumes customer role via STS and executes: delete existing instance (if `RECREATE`/`DELETE`), `CreateInstance` + poll `DescribeInstance` until `ACTIVE`, fetch default Hours of Operation, create Queues, Routing Profiles, Security Profiles, Users (encrypting generated temp passwords with `encryptSecret`), `CreateContactFlow` (using compiled Flow JSON), and optional `ClaimPhoneNumber` + `AssociatePhoneNumberContactFlow`.
+   - Archives `pgmq` message upon terminal completion.
+```
+
+### Prompt 7: Frontend Auth Context & Dual Email + SMS OTP Verification (`apps/web`)
+```text
+Build the React + Tailwind CSS foundation and Firebase dual-verification gate in `apps/web` using a clean single-page state-driven architecture (no React Router):
+1. Configure Firebase Client SDK in `apps/web/src/lib/firebase.ts` and TanStack `QueryClientProvider` in `apps/web/src/main.tsx`.
+2. Create `apps/web/src/context/AuthContext.tsx` managing Firebase user state, ID token retrieval (`getIdToken`), email verification polling, and `RecaptchaVerifier` + `linkWithPhoneNumber` SMS OTP verification.
+3. Build `apps/web/src/components/AuthGate.tsx` guiding the user sequentially through:
+   - Step 1: Sign Up / Sign In (Email & Password).
+   - Step 2: Email Verification confirmation ("Resend Email" + "I've Verified").
+   - Step 3: Phone Number SMS OTP entry & verification.
+4. Once both email and phone are verified, unlock the main single-page workspace (`AppShell.tsx`).
+```
+
+### Prompt 8: Frontend AWS 1-Click Sync & AI Flow Studio (`apps/web`)
+```text
+Build the AWS Onboarding wizard and interactive AI Flow Studio inside `apps/web`:
+1. Create `apps/web/src/components/AwsOnboardingStep.tsx`:
+   - Calls `GET /api/aws/onboarding-url` and displays a beginner-friendly 1-Click **"Launch AWS Quick-Create"** button plus a collapsible **"Paste Role ARN (Local Dev / Manual Sync)"** form calling `POST /api/aws/manual-sync`.
+   - Uses React Query (`refetchInterval: 3000`) on `GET /api/aws/status` until `status === 'VERIFIED'`.
+   - If an existing Connect instance is detected, clearly prompts the user to confirm **Delete & Recreate** (or **Import & Manage** in Phase 1.5).
+2. Create `apps/web/src/components/AiFlowStudio.tsx`:
+   - Split-pane UI: Left chat panel calling `POST /api/chat/message`, Right interactive diagram rendered with `@xyflow/react` from `blueprint.nodes` and `blueprint.edges`.
+   - Keep the **"Approve & Build Contact Center"** button disabled until `isReadyToCompile === true`, then call `POST /api/provision/start` and transition to the Provisioning Monitor view.
+```
+
+### Prompt 9: Frontend Live Provisioning Monitor & Burn-After-Read Credentials UI (`apps/web`)
+```text
+Build the live provisioning monitor and post-setup founder concierge in `apps/web`:
+1. Create `apps/web/src/components/ProvisioningMonitor.tsx`:
+   - Uses React Query (`refetchInterval: 3000`) on `GET /api/provision/jobs/:jobId` while status is `'QUEUED' | 'RUNNING' | 'DIAGNOSING' | 'AUTO_FIXING'`, stopping automatically on `'COMPLETED' | 'NEEDS_USER_ACTION' | 'FAILED'`.
+   - Displays progress bar, step-by-step live audit logs, and status badges.
+2. When status reaches `'COMPLETED'`:
+   - Render the Amazon Connect Access URL (`https://<alias>.my.connect.aws`), claimed phone number (or softphone guide), and a **"Save Now — Shown Once"** credentials card with a **Download CSV** button for the newly created Admin, Senior Exec, and Junior Exec accounts.
+   - Include a **Guided Launch Concierge** checklist helping non-technical founders log in, test browser softphone calls, and forward their business phone number.
+3. Verify `apps/web` builds cleanly (`npm run build`) with zero TypeScript errors.
 ```
 
 ---
 
-### Prompt 2: Supabase Database Migration & Customer AWS CloudFormation Template
+## 6. Reconciled Self-Healing Diagnostics Prompts (Prompts 10–12)
+
+> **Architectural Alignment Note:** These prompts extend your existing `/api/provision/...` routes and single-page React component architecture without introducing React Router.
+
+### Prompt 10: Shared Diagnostic Types & DiagnosticReport Schema (`packages/shared`)
 ```text
-Create the database migration file and the customer-side AWS CloudFormation onboarding template:
+Extend `packages/shared/src/types.ts` to support cross-account CloudTrail/CloudWatch auto-debugging and self-healing provisioning recovery without breaking existing `/api/provision` contracts:
+1. Define and export `DiagnosticReportSchema` (Zod) and `DiagnosticReport` type:
+   - `category`: `'ALIAS_CONFLICT' | 'FLOW_VALIDATION' | 'PHONE_NUMBER_COMPLIANCE' | 'MISSING_IAM_PERMISSION' | 'QUOTA_EXCEEDED' | 'ACCOUNT_VERIFICATION_HOLD' | 'UNKNOWN'`
+   - `isAutoFixable`: boolean
+   - `rootCauseSummary`: string (plain-English explanation for a non-technical founder)
+   - `userActionSteps`: string[] (ordered, actionable instructions if `isAutoFixable` is false)
+   - `suggestedFixAction`: `'APPEND_ALIAS_SUFFIX' | 'PATCH_FLOW_BLUEPRINT' | 'SKIP_PHONE_NUMBER' | 'NONE'`
+   - `patchedBlueprint`?: `FlowBlueprintIRSchema.optional()`
+   - `rawEvidenceSummary`: string (sanitized CloudTrail/CloudWatch snippet)
+2. Add optional `diagnosticReport?: DiagnosticReport | null` and `retryCount?: number` fields to `ProvisioningJob`.
+3. Verify `packages/shared` compiles cleanly with zero TypeScript errors.
+```
 
-1. Create `supabase/migrations/001_initial_schema.sql` containing:
-   - Extensions `uuid-ossp` and `pgmq`.
-   - Queue creation: `SELECT pgmq.create('connect_provisioning');`.
-   - Tables `users`, `aws_connections`, `contact_centers`, `chat_sessions`, and `provisioning_jobs` with exact foreign keys, unique constraints (enforcing 1 `aws_connection` per user and 1 `contact_center` per `aws_connection`), and check constraints.
-   - Helper PostgreSQL RPC functions so the Express Node.js backend can call `pgmq` cleanly via `supabase.rpc()`:
-     - `enqueue_provisioning_job(p_payload jsonb)` -> wraps `pgmq.send('connect_provisioning', p_payload)`
-     - `read_provisioning_job(p_vt int)` -> wraps `pgmq.read('connect_provisioning', p_vt, 1)`
-     - `archive_provisioning_job(p_msg_id bigint)` -> wraps `pgmq.archive('connect_provisioning', p_msg_id)`
+### Prompt 11: Cross-Account CloudTrail/CloudWatch Debugger & `/api/provision` Resume Endpoint (`apps/api`)
+```text
+Implement cross-account CloudTrail/CloudWatch diagnostics, self-healing retries, and job resume inside `apps/api` using our existing `/api/provision` route structure:
+1. Install `@aws-sdk/client-cloudtrail` and `@aws-sdk/client-cloudwatch-logs` in `apps/api`.
+2. Create `apps/api/src/services/awsDiagnosticsService.ts`:
+   - Accept temporary STS credentials, `region`, `failedStep`, `sdkError`, and optional `instanceAlias`.
+   - Query `CloudTrailClient` (`LookupEventsCommand` over the last 10 minutes for `connect.amazonaws.com`, `iam.amazonaws.com`, and `ds.amazonaws.com`).
+   - Query `CloudWatchLogsClient` (`FilterLogEventsCommand` on `/aws/connect/${instanceAlias}` when `instanceAlias` exists, catching `ResourceNotFoundException` safely).
+   - Sanitize all raw AWS log text by redacting 12-digit account IDs, full ARNs, and session tokens before sending to Gemini (`gemini-2.5-flash`).
+   - Return a validated `DiagnosticReport` object matching `DiagnosticReportSchema`.
+3. Update `apps/api/src/services/provisioningWorker.ts`:
+   - Wrap provisioning stages in try/catch. When `retry_count < 2`:
+     - Set job status to `'DIAGNOSING'` and call `awsDiagnosticsService`.
+     - Save `diagnostic_report` to `provisioning_jobs`.
+     - If `isAutoFixable === true`: set status to `'AUTO_FIXING'`, increment `retry_count`, apply the deterministic fix (`APPEND_ALIAS_SUFFIX`, `PATCH_FLOW_BLUEPRINT`, or `SKIP_PHONE_NUMBER`), and retry the step.
+     - If `isAutoFixable === false`: set status to `'NEEDS_USER_ACTION'` and exit cleanly without burning retries.
+   - If `retry_count >= 2` and the step still fails, mark the job `'FAILED'` with `diagnostic_report` preserved.
+4. Add `POST /api/provision/jobs/:jobId/resume` in `apps/api/src/routes/provision.ts` (authenticated):
+   - Verifies job ownership, checks status is `'NEEDS_USER_ACTION'` or `'FAILED'`, resets status to `'QUEUED'` and `retry_count` to `0`, and re-enqueues the job into `pgmq`.
+5. Verify `apps/api` compiles cleanly with zero TypeScript errors.
+```
 
-2. Create `infra/aws-onboarding-cfn.yaml` (AWS CloudFormation template) that non-technical users launch in their own AWS account via 1-click Quick-Create URL:
-   - Parameters: `ExternalId` (String), `PlatformAccountId` (String), `WebhookUrl` (String).
-   - Resource `ConnectAIProvisionerRole` (`AWS::IAM::Role`):
-     - `AssumeRolePolicyDocument` allowing `sts:AssumeRole` from `PlatformAccountId` ONLY when `sts:ExternalId` equals `ExternalId`.
-     - Inline policy granting least-privilege permissions required to create and manage an Amazon Connect instance: `connect:*`, `ds:CreateDirectory`, `ds:DescribeDirectories`, `ds:DeleteDirectory`, `iam:CreateServiceLinkedRole`, `iam:AttachRolePolicy`, `iam:PutRolePolicy`, `s3:CreateBucket`, `s3:PutBucketPolicy`, `kms:CreateKey`, `kms:DescribeKey`, `lex:GetBots` (for future Phase 2).
-   - Resource `WebhookNotifier` (an AWS CloudFormation Custom Resource using Python `urllib.request`) that sends an HTTP POST to `WebhookUrl` with `{ externalId, roleArn, awsAccountId, region }` on stack `Create` and `Update`, and always outputs `RoleArn` in CloudFormation `Outputs` so users can also copy-paste it if running locally.
+### Prompt 12: Self-Healing Status Timeline & Diagnostic Recovery Card (`apps/web`)
+```text
+Update our existing single-page React app in `apps/web` (preserving state-driven view switching without adding React Router) to support self-healing statuses, diagnostic recovery cards, and one-click resume:
+1. Ensure React Query polling on `GET /api/provision/jobs/:jobId` continues every 3 seconds while job status is `'QUEUED'`, `'RUNNING'`, `'DIAGNOSING'`, or `'AUTO_FIXING'`, and stops on `'COMPLETED'`, `'NEEDS_USER_ACTION'`, or `'FAILED'`.
+2. Update `apps/web/src/components/ProvisioningMonitor.tsx`:
+   - Render clear status indicators for `'DIAGNOSING'` (amber pulse: *"Inspecting AWS CloudTrail logs with AI..."*) and `'AUTO_FIXING'` (blue pulse: *"Auto-patching configuration and retrying..."*).
+   - If `diagnosticReport` exists on a `'COMPLETED'` job (e.g., `SKIP_PHONE_NUMBER`), display an info banner explaining that softphone/web routing is active and how to claim a local number later.
+3. Create `apps/web/src/components/DiagnosticRecoveryCard.tsx` and render it inside `ProvisioningMonitor.tsx` whenever status is `'NEEDS_USER_ACTION'` or `'FAILED'`:
+   - Display `diagnosticReport.rootCauseSummary` and numbered `diagnosticReport.userActionSteps`.
+   - If `diagnosticReport.category === 'MISSING_IAM_PERMISSION'`, render a button opening the 1-click CloudFormation Quick-Create URL.
+   - Render a **"Verify & Resume Setup"** button calling `POST /api/provision/jobs/:jobId/resume` and invalidating the job query so polling resumes immediately.
+   - Render an **"Ask AI Assistant About This Error"** button that injects `diagnosticReport` context into the existing chat interface.
+4. Verify `apps/web` builds cleanly (`npm run build`) with zero TypeScript errors.
 ```
 
 ---
 
-### Prompt 3: Standalone Express Backend Core, Firebase Auth Middleware & AWS STS Handshake
-```text
-Build the standalone Express backend foundation in `apps/api/src`:
+## 7. Incremental Phase 1.5: Day-2 Contact Center Management (Prompts 13–15)
 
-1. `config/env.ts`: Validate and export environment variables using Zod (`PORT`, `PUBLIC_API_URL`, `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `GEMINI_API_KEY`, `PLATFORM_AWS_ACCESS_KEY_ID`, `PLATFORM_AWS_SECRET_ACCESS_KEY`, `PLATFORM_AWS_ACCOUNT_ID`, `CFN_TEMPLATE_S3_URL`).
-2. `lib/supabase.ts`: Initialize Supabase admin client using `SUPABASE_SERVICE_ROLE_KEY`.
-3. `middleware/requireVerifiedUser.ts`:
-   - Extract `Authorization: Bearer <token>`.
-   - Verify token via `firebase-admin`.
-   - Enforce that `decodedToken.email_verified === true` and `decodedToken.phone_number` is present; otherwise return HTTP `403` with `{ code: 'VERIFICATION_REQUIRED', emailVerified, phoneVerified }`.
-   - Upsert the user into `public.users` and attach `req.user` (`id`, `firebaseUid`, `email`, `phoneNumber`).
-4. `services/awsStsService.ts`:
-   - Implement `assumeCustomerRole(roleArn: string, externalId: string, region: string)` using `@aws-sdk/client-sts` to return temporary AWS credentials.
-   - Implement `validateCustomerAwsAccess(roleArn: string, externalId: string, region: string)` which assumes the role and calls `ConnectClient.send(new ListInstancesCommand({}))` to verify permissions and check if any existing Connect instances already exist in that account.
-5. `routes/awsRoutes.ts`:
-   - `POST /api/aws/init-onboarding`: Creates or resets a `PENDING_SYNC` row in `aws_connections` with a fresh `external_id` UUID, and constructs the 1-click AWS CloudFormation Quick-Create URL pre-filled with `ExternalId`, `PlatformAccountId`, and `WebhookUrl` (`${PUBLIC_API_URL}/api/aws/webhook`).
-   - `POST /api/aws/webhook`: Endpoint called by the customer's CloudFormation stack. Validates `externalId` exists in `aws_connections`, saves `iam_role_arn` and `aws_account_id`, runs `validateCustomerAwsAccess`, and updates status to `VERIFIED` (or `INVALID_PERMISSIONS`).
-   - `POST /api/aws/manual-sync`: Endpoint allowing a user to paste a `roleArn` (and optional `region`) directly in the UI—especially useful during local development without a public webhook tunnel—running the same `validateCustomerAwsAccess` check.
-   - `GET /api/aws/status`: Returns the user's current `aws_connections` record and any existing `contact_centers` record (used by React Query polling).
+> ### ⚠️ Incremental Release Notice & Required Manual Updates (Before Running Prompts 13–15)
+> **This is an incremental Phase 1.5 expansion** that adds **Day-2 Management (Import, AI Audit/Auto-Fix, Feature Mutations, and Instant Rollback)** on top of your greenfield provisioning app.
+>
+> Before running Prompts 13–15, apply these **4 specific manual updates**:
+> 1. **Update Customer AWS CloudFormation Stack:** Prompt 13 adds `connect:List*`, `connect:Describe*`, and `connect:Update*` permissions to `infra/aws-onboarding-cfn.yaml`. Re-upload the updated YAML to your public S3 bucket (`CFN_TEMPLATE_S3_URL`). Any AWS account synced earlier must click **Update Stack** in AWS CloudFormation before using Day-2 features.
+> 2. **Run Supabase Migration `003`:** Execute `supabase/migrations/003_day2_management_and_revisions.sql` in your **Supabase Dashboard -> SQL Editor** to create `contact_center_snapshots` and `flow_revisions` with RLS enabled.
+> 3. **Route & Single-Page Preservation:** Adds a `/api/manage/...` route group alongside `/api/provision/...` and adds a **Manage Existing Instance** studio inside your existing single-page React app (no React Router refactor).
+> 4. **Gemini Free-Tier Token Management:** Snapshots strip verbose AWS metadata before sending to `gemini-2.5-flash` to stay within free-tier token-per-minute limits.
+
+### Prompt 13: Day-2 Shared Types, Migration `003` & Expanded IAM Permissions
+```text
+[INCREMENTAL FEATURE — PHASE 1.5: DAY-2 IMPORT, AUDIT & MANAGEMENT]
+Note: This is an incremental extension on top of our existing codebase. Do not break existing `/api/provision` endpoints or single-page state navigation.
+
+1. Extend `packages/shared/src/types.ts`:
+   - Define and export `ContactCenterSnapshotSchema` & `ContactCenterSnapshot` type capturing:
+     - `instanceId`, `instanceAlias`, `instanceArn`, `region`, `capturedAt`
+     - `hoursOfOperation`: array of `{ id, name, timeZone, configSummary }`
+     - `queues`: array of `{ id, name, status, hoursOfOperationId }`
+     - `routingProfiles`: array of `{ id, name, defaultOutboundQueueId, queueIds }`
+     - `securityProfiles`: array of `{ id, name }`
+     - `users`: array of `{ id, username, firstName, lastName, routingProfileId, securityProfileIds }`
+     - `contactFlows`: array of `{ id, name, type, rawContentJson, parsedBlueprint?: FlowBlueprintIR }`
+     - `phoneNumbers`: array of `{ id, phoneNumber, targetArn }`
+   - Define and export `ChangePlanActionSchema` & `ChangePlanSchema` (Zod) for AI-proposed mutations:
+     - `summary`: string
+     - `auditFindings`: array of `{ severity: 'CRITICAL' | 'WARNING' | 'INFO', issue: string, fixDescription: string }`
+     - `actions`: array of discriminated union operations:
+       - `{ type: 'CREATE_QUEUE', name: string, description?: string, hoursOfOperationId: string }`
+       - `{ type: 'UPDATE_HOURS', hoursOfOperationId: string, name: string, timeZone: string, schedule: Array<{ day: string, startHour: number, startMinute: number, endHour: number, endMinute: number }> }`
+       - `{ type: 'CREATE_USERS', users: Array<{ username: string, firstName: string, lastName: string, roleType: 'ADMIN' | 'SENIOR_EXEC' | 'JUNIOR_EXEC' }> }`
+       - `{ type: 'UPDATE_CONTACT_FLOW', contactFlowId: string, flowName: string, updatedBlueprint: FlowBlueprintIR }`
+       - `{ type: 'ASSOCIATE_PHONE_FLOW', phoneNumberId: string, contactFlowId: string }`
+
+2. Create `supabase/migrations/003_day2_management_and_revisions.sql` matching Section 3.3 of `low-level-design.md` with RLS enabled on `contact_center_snapshots` and `flow_revisions`.
+
+3. Update `infra/aws-onboarding-cfn.yaml`:
+   - Add a new policy statement (`Sid: Day2InspectAndManageConnect`) to `ConnectAIProvisionerRole` granting:
+     - Read/Discovery: `connect:ListQueues`, `connect:ListRoutingProfiles`, `connect:ListUsers`, `connect:DescribeUser`, `connect:ListSecurityProfiles`, `connect:ListHoursOfOperations`, `connect:DescribeHoursOfOperation`, `connect:ListContactFlows`, `connect:DescribeContactFlow`, `connect:ListPhoneNumbersV2`
+     - Mutations: `connect:UpdateContactFlowContent`, `connect:UpdateContactFlowName`, `connect:UpdateQueueStatus`, `connect:UpdateQueueHoursOfOperation`, `connect:UpdateRoutingProfileQueues`, `connect:UpdateUserRoutingProfile`, `connect:UpdateUserSecurityProfiles`, `connect:UpdateHoursOfOperation`, `connect:DeleteUser`
+
+Verify `packages/shared` compiles with zero TypeScript errors and validate `infra/aws-onboarding-cfn.yaml`.
 ```
 
----
-
-### Prompt 4: Gemini AI Architect Service & Deterministic Connect Flow Compiler
+### Prompt 14: Live Instance Inspector, AI Auditor & Mutation Engine (`apps/api`)
 ```text
-Build the AI conversation engine and deterministic Amazon Connect Flow JSON compiler in `apps/api/src`:
+[INCREMENTAL FEATURE — PHASE 1.5: DAY-2 BACKEND SERVICES & `/api/manage` ROUTES]
+Implement live Amazon Connect discovery, LLM auditing/feature planning, snapshot-backed mutations, and flow rollback in `apps/api`:
 
-1. `services/geminiArchitectService.ts`:
-   - Initialize Google Gemini SDK (`@google/genai`) using `GEMINI_API_KEY` and free-tier model `gemini-2.5-flash`.
-   - Write a detailed system instruction guiding the LLM to help non-technical startup founders design a customer support contact center:
-     - Ask 1–2 concise questions at a time if information is missing: (a) Greeting & business purpose, (b) Team roles and user counts (e.g., Admin, Senior, Junior executives), (c) Queues and IVR menu options (e.g., Press 1 for Support, Press 2 for Billing), (d) Whether to include a Phase 2 Amazon Lex Voice Bot placeholder node (explain clearly what it does if the user asks "explain more").
-     - Also support a `POST_SETUP_GUIDE` mode to answer post-deployment founder questions (testing softphone calls, inviting team members, forwarding business numbers).
-     - Always return valid JSON matching `GeminiArchitectResponse` using Gemini's `responseSchema` structured output configuration.
-     - Keep conversation context trimmed to the last 10 messages plus the latest `FlowBlueprintIR` to stay well within free-tier token/RPM limits, and add a retry wrapper with exponential backoff on HTTP 429 errors.
+1. Create `apps/api/src/services/awsConnectInspectorService.ts`:
+   - Accept temporary STS credentials, `region`, and `instanceId`.
+   - Fetch queues, routing profiles, security profiles, hours of operation, users (`ListUsers` + `DescribeUser`), contact flows (`ListContactFlows` + `DescribeContactFlow` for `CONTACT_FLOW` types), and phone numbers (`ListPhoneNumbersV2`).
+   - Include a deterministic reverse-parser helper (`parseConnectFlowToBlueprint(rawContentJson)`) that maps existing Amazon Connect Flow blocks back into `FlowBlueprintIR` (with safe fallback nodes for custom/unrecognized blocks) so existing flows render cleanly in React Flow.
+   - Save and return the normalized `ContactCenterSnapshot` in Supabase `contact_center_snapshots`.
 
-2. `services/flowCompiler.ts`:
-   - Implement `compileBlueprintToConnectFlow(ir: FlowBlueprintIR)` which deterministically transforms `FlowBlueprintIR` into:
-     - `connectFlowJson`: A 100% valid Amazon Connect Contact Flow JSON (`Version: "2019-10-30"`, `StartAction`, `Metadata`, and `Actions` array) using real `uuidv4()` identifiers:
-       - Block 1: `MessageParticipant` playing `ir.welcomeGreeting`.
-       - Block 2 (if `ir.enableLexPlaceholder` is true): `MessageParticipant` stating *"AI Voice Assistant module placeholder active - routing to menu"*.
-       - Block 3: `GetParticipantInput` reading 1 DTMF digit with branches mapped to `ir.routingRules` (`Condition: Equals`, `Operand: rule.dtmfKey`) and a default timeout/error fallback to the first queue.
-       - Queue Blocks: For each queue in `ir.queues`, generate `UpdateContactTargetQueue` (`SetWorkingQueue`) -> `TransferContactToQueue` -> `DisconnectParticipant`.
-     - `reactFlowGraph`: Generates `nodes` (with clean auto-layout X/Y coordinates) and `edges` (with DTMF key labels) so the frontend can visually render the exact contact flow diagram.
+2. Create `apps/api/src/services/day2ArchitectService.ts`:
+   - Accept the user's natural-language prompt, the current `ContactCenterSnapshot`, and optional recent CloudWatch logs from `/aws/connect/<instanceAlias>`.
+   - Sanitize any 12-digit AWS account IDs or ARNs before calling Gemini (`gemini-2.5-flash`) with a structured JSON output schema matching `ChangePlanSchema`.
+   - Validate all returned `updatedBlueprint` objects with `FlowBlueprintIRSchema` and pre-compile them with our deterministic Connect Flow compiler to guarantee zero broken `NextAction` pointers before returning the `ChangePlan` to the frontend.
 
-3. `routes/chatRoutes.ts`:
-   - `POST /api/chat/message`: Accepts `{ sessionId?, message, mode?: 'ARCHITECT' | 'POST_SETUP_GUIDE' }`, appends user message to `chat_sessions`, invokes `geminiArchitectService`, compiles `flowBlueprintIR` via `flowCompiler`, updates `chat_sessions`, and returns `{ sessionId, assistantMessage, isReadyToCompile, missingInfoChecklist, flowBlueprintIR, reactFlowGraph }`.
-   - `POST /api/chat/approve`: Marks `chat_sessions.is_approved = true` after validating `flowBlueprintIR` with Zod.
+3. Create `apps/api/src/services/day2MutationService.ts`:
+   - Execute an approved `ChangePlan` sequentially using temporary STS credentials:
+     - Before executing `UPDATE_CONTACT_FLOW`, fetch the live flow via `DescribeContactFlow` and insert its current `Content` into `flow_revisions` for rollback safety.
+     - For `CREATE_USERS`, encrypt generated temporary passwords with AES-256-GCM (`CREDENTIALS_ENCRYPTION_KEY`) and return them once in the response.
+     - After all actions succeed, refresh `contact_center_snapshots`.
+   - Add a `rollbackLastFlowChange(userId, instanceId, revisionId)` method that restores `previous_content_json` via `UpdateContactFlowContent`.
+
+4. Create `apps/api/src/routes/manage.ts` and mount it at `/api/manage` in `apps/api/src/index.ts` (protected by Firebase auth middleware):
+   - `POST /api/manage/import` — Discovers the active Connect instance in the user's synced AWS account and returns `ContactCenterSnapshot`.
+   - `POST /api/manage/plan` — Accepts `{ instanceId, prompt, includeCloudWatchLogs }`, runs `day2ArchitectService`, and returns a previewable `ChangePlan`.
+   - `POST /api/manage/apply` — Validates and executes an approved `ChangePlan`, returning execution results and any one-time encrypted-at-rest user credentials.
+   - `GET /api/manage/revisions/:instanceId` & `POST /api/manage/rollback/:revisionId` — Lists and restores prior contact flow versions.
+
+Verify `apps/api` compiles cleanly with zero TypeScript errors.
 ```
 
----
-
-### Prompt 5: In-Process Node Provisioning Worker (`pgmq` + Amazon Connect SDK)
+### Prompt 15: Single-Page "Manage Existing Contact Center" Studio & Diff Approval UI (`apps/web`)
 ```text
-Build the asynchronous provisioning routes and in-process Node.js background worker in `apps/api/src`:
+[INCREMENTAL FEATURE — PHASE 1.5: DAY-2 SINGLE-PAGE FRONTEND UI]
+Extend our existing single-page React app in `apps/web` (preserving state-driven navigation without adding React Router) so users who already have an Amazon Connect instance can inspect, audit/fix, and add features via AI chat:
 
-1. `routes/provisionRoutes.ts`:
-   - `POST /api/provision/start`: Accepts `{ chatSessionId, action: 'CREATE' | 'RECREATE' }`.
-     - Verify `aws_connections.status === 'VERIFIED'` and `chat_sessions.is_approved === true`.
-     - Check `contact_centers` for this `aws_connection_id`. If one already exists and `action === 'CREATE'`, return HTTP `409 Conflict` (`INSTANCE_ALREADY_EXISTS`).
-     - Insert a `QUEUED` row in `provisioning_jobs` and call `supabase.rpc('enqueue_provisioning_job', { p_payload: { jobId, userId, awsConnectionId, chatSessionId, action } })`.
-   - `POST /api/provision/delete`: Enqueues a `DELETE` job to tear down the user's existing contact center.
-   - `GET /api/provision/jobs/:jobId`: Returns current `provisioning_jobs` row (`status`, `currentStep`, `progressPercent`, `provisionedArtifacts`, `errorMessage`) for React Query polling.
+1. Update the AWS Sync / Home state in `apps/web`:
+   - When `GET /api/aws/status` detects an existing Amazon Connect instance in the user's AWS account, present two clear choices alongside the existing Delete & Recreate option:
+     - **"Import & Manage Existing Contact Center"** (primary CTA -> calls `POST /api/manage/import` and switches into the Day-2 Management Studio view).
+     - **"Delete & Recreate From Scratch"** (existing flow).
 
-2. `workers/provisioningWorker.ts`:
-   - Implement a resilient in-process polling worker (`startProvisioningWorker()` and `stopProvisioningWorker()`) using `supabase.rpc('read_provisioning_job', { p_vt: 300 })`. When no message is returned, sleep 3000ms.
-   - Use `assumeCustomerRole` from `awsStsService.ts` to instantiate `ConnectClient`.
-   - Execute steps idempotently, updating `provisioning_jobs` (`current_step`, `progress_percent`, `provisioned_artifacts`) after each step:
-     - **Step 1 (If `RECREATE` or `DELETE`):** Call `DeleteInstanceCommand`, then poll `DescribeInstanceCommand` every 10s until `ResourceNotFoundException` is caught, then wait 15s cooldown. Delete old row from `contact_centers`. (If `DELETE` only, mark job `COMPLETED` and archive message).
-     - **Step 2 (`CREATE_INSTANCE` - 20%):** Call `CreateInstanceCommand` with `IdentityManagementType: 'CONNECT_MANAGED'`, unique `InstanceAlias` (`${ir.instanceAliasPrefix}-${random4Chars}`), `InboundCallsEnabled: true`, `OutboundCallsEnabled: true`. Save `InstanceId` and `InstanceArn`.
-     - **Step 3 (`WAIT_INSTANCE_ACTIVE` - 45%):** Poll `DescribeInstanceCommand` every 15s (up to 6 minutes) until `Instance.InstanceStatus === 'ACTIVE'`. Save `ServiceRole` and `AccessUrl`.
-     - **Step 4 (`CONFIGURE_HOURS_AND_QUEUES` - 65%):** Fetch default `HoursOfOperation` via `ListHoursOfOperationsCommand`, then create each queue in `ir.queues` via `CreateQueueCommand`, saving a map of `queueName -> queueArn`.
-     - **Step 5 (`CREATE_ROUTING_AND_USERS` - 80%):** Create a `RoutingProfile` linked to the created queues via `CreateRoutingProfileCommand`. Fetch `SecurityProfiles` (`Admin`, `Agent`) via `ListSecurityProfilesCommand`. Create user accounts for each role in `ir.roles` via `CreateUserCommand` with generated temporary passwords (store generated usernames/temp passwords in `provisioned_artifacts` so the user can view them once).
-     - **Step 6 (`DEPLOY_CONTACT_FLOW` - 90%):** Replace placeholder queue ARNs inside `compiled_connect_flow` with the real AWS Queue ARNs created in Step 4, then call `CreateContactFlowCommand` (`Type: 'CONTACT_FLOW'`).
-     - **Step 7 (`CLAIM_PHONE_NUMBER` - 95%):** In a non-fatal `try/catch`, search a toll-free or DID number via `SearchAvailablePhoneNumbersCommand` (`PhoneNumberCountryCode: 'US'`, `PhoneNumberType: 'TOLL_FREE'`) and claim + associate it to the contact flow via `ClaimPhoneNumberCommand` + `AssociatePhoneNumberContactFlowCommand`. If region/account restricts number claiming, record a warning note in `provisioned_artifacts.phoneWarning` without failing the job.
-     - **Step 8 (`FINALIZE` - 100%):** Insert active record into `contact_centers`, mark `provisioning_jobs.status = 'COMPLETED'`, and call `archive_provisioning_job`.
-3. `apps/api/src/index.ts`: Start the Express HTTP server on `PORT`, call `startProvisioningWorker()`, and attach `SIGINT`/`SIGTERM` handlers for clean shutdown.
-```
+2. Create `apps/web/src/components/Day2ManagementStudio.tsx` rendered inside our single-page app when in Day-2 mode:
+   - **Left/Top Live Inventory Strip:** Displays current instance alias, region, active queues, agent count, hours of operation, and claimed phone numbers from `ContactCenterSnapshot`, plus a **"Refresh Snapshot"** button.
+   - **Center Interactive Flow Canvas:** Renders the imported flow's `parsedBlueprint` in our existing React Flow component; when a `ChangePlan` includes `UPDATE_CONTACT_FLOW`, preview the updated graph with highlighted modified/added nodes before applying.
+   - **Right AI Day-2 Copilot Panel:**
+     - Quick-action prompt chips: *"Audit & Fix Issues"*, *"Add New Queue & Agents"*, *"Update Business Hours"*, *"Add VIP Greeting"*.
+     - Calls `POST /api/manage/plan` and renders an **Audit Findings & Proposed Change Plan Card** listing severity badges (`CRITICAL`, `WARNING`, `INFO`) and exact AWS mutations to be performed.
+     - **"Approve & Apply Changes"** button calling `POST /api/manage/apply` (displaying any newly created agent credentials in our burn-after-read CSV download modal).
+     - **"Flow History & Undo"** drawer calling `GET /api/manage/revisions/:instanceId` and `POST /api/manage/rollback/:revisionId` so users can revert any contact flow update in one click.
 
----
-
-### Prompt 6: Frontend Firebase Auth (Email + SMS OTP) & Context Provider
-```text
-Build the authentication and global state layer in `apps/web/src`:
-
-1. `lib/firebase.ts`: Initialize Firebase App and export `auth` (`getAuth`).
-2. `lib/apiClient.ts`: Create an Axios instance pointing to `VITE_API_BASE_URL` with a request interceptor that automatically attaches the current user's fresh Firebase ID token (`await auth.currentUser?.getIdToken()`) in the `Authorization: Bearer` header.
-3. `context/AppContext.tsx`: Create `AppProvider` and `useApp()` hook managing:
-   - `firebaseUser`, `authLoading`, `emailVerified`, `phoneVerified`
-   - `awsConnection` (synced via React Query)
-   - `contactCenter` (synced via React Query)
-   - `activeChatSessionId`, `setActiveChatSessionId`
-   - `activeJobId`, `setActiveJobId`
-4. `components/AuthGate.tsx`: A clean, multi-step Tailwind CSS authentication & verification flow:
-   - **Step 1 (Sign Up / Sign In):** Email & password form with toggle between Login and Register.
-   - **Step 2 (Email Verification Gate):** If `!user.emailVerified`, show a clear screen instructing the user to click the link sent to their email, with "Resend Verification Email" and "I've Verified — Check Now" (`user.reload()`) buttons.
-   - **Step 3 (Phone Number & OTP Verification Gate):** If `!user.phoneNumber`, render phone input with country code, invisible Firebase `RecaptchaVerifier`, SMS OTP code input (`linkWithPhoneNumber` / `confirmationResult.confirm(otp)`), and error handling.
-   - Only render `children` once both email AND phone are verified.
-```
-
----
-
-### Prompt 7: Frontend AWS Onboarding Wizard & React Query Polling
-```text
-Build the AWS Account Connection & Contact Center Status dashboard in `apps/web/src/components`:
-
-1. `AwsOnboardingCard.tsx`:
-   - Uses `@tanstack/react-query` (`useQuery`) to poll `GET /api/aws/status` every `3000ms` while `status === 'PENDING_SYNC'`, and automatically stops fast polling once `status === 'VERIFIED'`.
-   - Displays a beginner-friendly 3-step guide for non-technical startup founders:
-     - **Button 1 ("Generate 1-Click AWS Setup Link"):** Calls `POST /api/aws/init-onboarding` and opens the AWS CloudFormation Quick-Create URL in a new tab.
-     - Visual instructions: *"1. Sign into your AWS Console -> 2. Check 'I acknowledge AWS CloudFormation might create IAM resources' -> 3. Click 'Create stack' -> 4. Return here; this page will auto-unlock automatically (or paste the RoleArn output below if testing on localhost)."*
-     - Prominent **"Paste IAM Role ARN (Instant Sync / Local Dev)"** input box calling `POST /api/aws/manual-sync` with region selector (`us-east-1`, `us-west-2`, `eu-west-2`, `ap-southeast-2`).
-2. `ExistingCenterBanner.tsx`:
-   - Shown when `awsConnection.status === 'VERIFIED'` and an active `contactCenter` already exists.
-   - Displays Instance Alias, Direct Connect Access URL (`https://<alias>.my.connect.aws`), Claimed Phone Number (or Softphone-only notice), and two action buttons:
-     - **"View / Delete Contact Center"** (with confirmation modal calling `POST /api/provision/delete`)
-     - **"Delete & Recreate via AI Studio"** (triggers warning that existing instance will be deleted before creating the new one).
-```
-
----
-
-### Prompt 8: Frontend AI Flow Studio (Gemini Chat + Interactive React Flow Diagram)
-```text
-Build the split-screen AI Contact Center Studio in `apps/web/src/components/FlowStudio.tsx`:
-
-1. **Left Pane — AI Architect Chat:**
-   - Displays conversation history (`assistant` and `user` bubbles) with a starter prompt chip bar (e.g., *"Customer support team with 1 admin, 2 senior & 7 junior agents"*, *"E-commerce order tracking & returns desk"*).
-   - Sends user messages to `POST /api/chat/message` via React Query `useMutation`.
-   - Displays a live **Readiness Checklist** badge bar showing what Gemini still needs (Greeting, Roles, Queues, Routing) vs. what is already captured.
-   - Includes a toggle/explanation card for **Phase 2 Amazon Lex Voice Bot Placeholder** when discussed in chat.
-2. **Right Pane — Live React Flow Visual Diagram (`@xyflow/react`):**
-   - Renders `reactFlowGraph.nodes` and `reactFlowGraph.edges` in real time as the user chats with Gemini, complete with `<Background />`, `<Controls />`, and custom styled nodes for Greeting, IVR Menu, Queues, and Agent Roles.
-   - Includes a **"View Raw Connect JSON"** drawer toggle for technical inspection.
-   - Displays a prominent **"Approve & Build Contact Center"** button (enabled when `isReadyToCompile === true`), which calls `POST /api/chat/approve` and then `POST /api/provision/start` (`action: 'CREATE'` or `'RECREATE'`), setting `activeJobId` in `AppContext`.
-```
-
----
-
-### Prompt 9: Frontend Live Provisioning Tracker, Post-Setup Guided Concierge & App Assembly
-```text
-Build the live provisioning monitor, post-setup LLM launch concierge, and assemble the complete React application in `apps/web/src`:
-
-1. `components/ProvisioningTracker.tsx`:
-   - Uses React Query (`useQuery`) polling `GET /api/provision/jobs/:jobId` every `4000ms` until `status === 'COMPLETED' || status === 'FAILED'`.
-   - Renders a vertical step-by-step progress stepper (`QUEUED` -> `CREATE_INSTANCE` -> `WAIT_INSTANCE_ACTIVE` -> `CONFIGURE_HOURS_AND_QUEUES` -> `CREATE_ROUTING_AND_USERS` -> `DEPLOY_CONTACT_FLOW` -> `CLAIM_PHONE_NUMBER` -> `COMPLETED`) with an animated progress bar (`progressPercent%`) and estimated remaining time notice (~3 minutes).
-   - On `FAILED`, displays the exact error message and a **"Retry Provisioning"** button.
-2. `components/LaunchConciergeModal.tsx`:
-   - Displayed immediately when `status === 'COMPLETED'`.
-   - Shows the generated **Admin & Agent Credentials table** (usernames, roles, temporary passwords with copy buttons) and direct Connect Access URL.
-   - Embeds a **Post-Setup AI Concierge** panel where a non-technical founder can click quick-action guides or ask follow-up questions (powered by `/api/chat/message` with `mode: 'POST_SETUP_GUIDE'`):
-     - *"How do I log in and test my first call in the browser?"*
-     - *"How do I forward my existing business phone number to Connect?"*
-     - *"How do I invite my 2 senior and 7 junior team members?"*
-3. `App.tsx`:
-   - Wrap the application in `QueryClientProvider` and `AppProvider` inside `AuthGate`.
-   - Render a clean top navigation bar showing Verified Email/Phone badges, Connected AWS Account ID badge, and Logout button.
-   - Orchestrate the seamless user journey: `AwsOnboardingCard` -> `ExistingCenterBanner` (if exists) -> `FlowStudio` -> `ProvisioningTracker` -> `LaunchConciergeModal`.
-4. Verify TypeScript compilation across `packages/shared`, `apps/api`, and `apps/web` (`npm run build`) and fix any type or import errors so the project builds cleanly.
+Verify `apps/web` builds cleanly (`npm run build`) with zero TypeScript or Tailwind CSS errors.
 ```

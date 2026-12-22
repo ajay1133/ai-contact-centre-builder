@@ -1,19 +1,12 @@
 import type { NextFunction, Request, Response } from 'express';
 import { firebaseAuth } from '../lib/firebaseAdmin.js';
-import { supabase } from '../lib/supabase.js';
+import { prisma } from '../lib/prisma.js';
 
 export interface AuthenticatedUser {
   id: string;
   firebaseUid: string;
   email: string;
   phoneNumber: string;
-}
-
-interface UserRow {
-  id: string;
-  firebase_uid: string;
-  email: string;
-  phone_number: string;
 }
 
 declare global {
@@ -59,30 +52,38 @@ export async function requireVerifiedUser(
     return;
   }
 
-  const { data, error } = await supabase
-    .from('users')
-    .upsert(
-      {
-        firebase_uid: decoded.uid,
-        email: decoded.email,
-        phone_number: decoded.phone_number,
-        is_verified: true,
-      },
-      { onConflict: 'firebase_uid' },
-    )
-    .select('id, firebase_uid, email, phone_number')
-    .single<UserRow>();
+  // emailVerified/phoneVerified above guarantee both values are non-empty strings.
+  const email = decoded.email as string;
+  const phoneNumber = decoded.phone_number as string;
 
-  if (error) {
-    next(new Error(`Failed to upsert user: ${error.message}`));
+  let data;
+  try {
+    data = await prisma.user.upsert({
+      where: { firebaseUid: decoded.uid },
+      create: {
+        firebaseUid: decoded.uid,
+        email,
+        phoneNumber,
+        isVerified: true,
+      },
+      update: {
+        email,
+        phoneNumber,
+        isVerified: true,
+      },
+      select: { id: true, firebaseUid: true, email: true, phoneNumber: true },
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    next(new Error(`Failed to upsert user: ${message}`));
     return;
   }
 
   req.user = {
     id: data.id,
-    firebaseUid: data.firebase_uid,
+    firebaseUid: data.firebaseUid,
     email: data.email,
-    phoneNumber: data.phone_number,
+    phoneNumber: data.phoneNumber,
   };
   next();
 }

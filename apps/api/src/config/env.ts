@@ -2,7 +2,7 @@ import 'dotenv/config';
 import { z } from 'zod';
 
 const envSchema = z.object({
-  PORT: z.coerce.number().int().positive().default(4000),
+  PORT: z.coerce.number().int().positive().default(3000),
   PUBLIC_API_URL: z.url(),
   CORS_ORIGINS: z
     .string()
@@ -21,8 +21,8 @@ const envSchema = z.object({
     .min(1)
     .transform((value) => value.replace(/\\n/g, '\n')),
 
-  SUPABASE_URL: z.url(),
-  SUPABASE_SERVICE_ROLE_KEY: z.string().min(1),
+  DATABASE_URL: z.string().min(1),
+  DIRECT_URL: z.string().min(1),
 
   GEMINI_API_KEY: z.string().min(1),
   GEMINI_MODEL: z.string().default('gemini-2.5-flash'),
@@ -33,6 +33,13 @@ const envSchema = z.object({
   PLATFORM_AWS_REGION: z.string().default('us-east-1'),
 
   CFN_TEMPLATE_S3_URL: z.url(),
+
+  // Base64-encoded 32-byte key for AES-256-GCM encryption of temporary passwords.
+  ARTIFACT_ENCRYPTION_KEY: z
+    .string()
+    .refine((value) => Buffer.from(value, 'base64').length === 32, {
+      message: 'must be a base64-encoded 32-byte key',
+    }),
 });
 
 const parsed = envSchema.safeParse(process.env);

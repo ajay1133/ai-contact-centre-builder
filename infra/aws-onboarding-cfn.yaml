@@ -40,20 +40,75 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Effect: Allow
+              - Sid: AmazonConnectManagement
+                Effect: Allow
                 Action:
-                  - connect:*
-                  - ds:CreateDirectory
-                  - ds:DescribeDirectories
-                  - ds:DeleteDirectory
-                  - iam:CreateServiceLinkedRole
-                  - iam:AttachRolePolicy
-                  - iam:PutRolePolicy
+                  - connect:CreateInstance
+                  - connect:DescribeInstance
+                  - connect:DeleteInstance
+                  - connect:ListInstances
+                  - connect:ListHoursOfOperations
+                  - connect:CreateQueue
+                  - connect:ListQueues
+                  - connect:CreateRoutingProfile
+                  - connect:ListRoutingProfiles
+                  - connect:CreateSecurityProfile
+                  - connect:ListSecurityProfiles
+                  - connect:CreateUser
+                  - connect:ListUsers
+                  - connect:CreateContactFlow
+                  - connect:ListContactFlows
+                  - connect:UpdateContactFlowContent
+                  - connect:SearchAvailablePhoneNumbers
+                  - connect:ClaimPhoneNumber
+                  - connect:AssociatePhoneNumberContactFlow
+                Resource: '*'
+              - Sid: ConnectServiceLinkedRole
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/connect.amazonaws.com/*'
+                Condition:
+                  StringEquals:
+                    iam:AWSServiceName: connect.amazonaws.com
+              - Sid: ConnectStorageBuckets
+                Effect: Allow
+                Action:
                   - s3:CreateBucket
-                  - s3:PutBucketPolicy
-                  - kms:CreateKey
-                  - kms:DescribeKey
-                  - lex:GetBots
+                  - s3:PutEncryptionConfiguration
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::amazon-connect-*'
+              - Sid: ConnectEncryptionKeys
+                Effect: Allow
+                Action: kms:CreateAlias
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:alias/amazon-connect-*'
+              - Sid: ConnectEncryptionKeyCreation
+                Effect: Allow
+                Action: kms:CreateKey
+                Resource: '*'
+              - Sid: ProvisioningDiagnostics
+                Effect: Allow
+                Action:
+                  - cloudtrail:LookupEvents
+                  - logs:FilterLogEvents
+                Resource: '*'
+              - Sid: Day2InspectAndManageConnect
+                Effect: Allow
+                Action:
+                  - connect:ListQueues
+                  - connect:DescribeQueue
+                  - connect:ListRoutingProfiles
+                  - connect:DescribeRoutingProfile
+                  - connect:ListRoutingProfileQueues
+                  - connect:ListUsers
+                  - connect:DescribeUser
+                  - connect:ListSecurityProfiles
+                  - connect:ListHoursOfOperations
+                  - connect:DescribeHoursOfOperation
+                  - connect:ListContactFlows
+                  - connect:DescribeContactFlow
+                  - connect:ListPhoneNumbersV2
+                  - connect:UpdateContactFlowContent
+                  - connect:UpdateContactFlowName
+                  - connect:UpdateHoursOfOperation
                 Resource: '*'
 
   WebhookNotifierRole:
